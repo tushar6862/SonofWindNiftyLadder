@@ -627,35 +627,6 @@ def fyers_topbar_focus():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
-@app.route("/api/cd/range", methods=["GET"])
-def cd_range():
-    """SENSEX future range from the saved timeframe, candle count, and min gap. The forming bar is excluded."""
-    try:
-        from market.cd_range import get_cd_range
-
-        allowed_tf = (1, 5, 15, 30)
-        try:
-            tf = int(request.args.get("tf", 15))
-        except (TypeError, ValueError):
-            tf = 15
-        if tf not in allowed_tf:
-            tf = 15
-        try:
-            candles = int(request.args.get("candles", 4))
-        except (TypeError, ValueError):
-            candles = 4
-        candles = max(1, min(20, candles))
-        try:
-            gap = float(request.args.get("gap", 50))
-        except (TypeError, ValueError):
-            gap = 50.0
-        if gap < 0 or gap > 100000:
-            gap = 50.0
-        return jsonify(get_cd_range(candles, tf, gap))
-    except Exception as e:
-        return jsonify({"ok": False, "index": "SENSEX", "error": str(e)}), 500
-
-
 @app.post("/api/md/dada/range")
 def md_dada_range():
     """DADA strategy: first 15-min (09:15–09:30 IST) spot HIGH / LOW."""
@@ -757,32 +728,6 @@ def md_dada_sl3m():
 def md_dada_sl5m():
     """Backward-compatible alias → 1m ORB SL bars."""
     return md_dada_sl1m()
-
-
-@app.post("/api/md/nifty_snake/hedge_candidates")
-def md_nifty_snake_hedge_candidates():
-    """NIFTY Snake: far-OTM same-side strikes for a ~3–4 Rs long hedge."""
-    username = (_current_user() or "").strip().upper()
-    if not username:
-        return jsonify({"ok": False, "error": "Unauthorized"}), 401
-    data = request.get_json(silent=True) or {}
-    expiry = str(data.get("expiry") or data.get("expiryApi") or "").strip()
-    option_type = str(data.get("optionType") or data.get("side") or "").strip().upper()
-    try:
-        spot = float(data.get("spot") or data.get("spotLtp") or 0)
-        step = float(data.get("step") or 50)
-    except Exception:
-        return jsonify({"ok": False, "error": "invalid spot/step"}), 400
-    try:
-        from market.nifty_snake import list_hedge_candidates
-
-        rows = list_hedge_candidates(expiry=expiry, option_type=option_type, spot=spot, step=step)
-    except ValueError as e:
-        return jsonify({"ok": False, "error": str(e)}), 400
-    except Exception as e:
-        app.logger.exception("md_nifty_snake_hedge_candidates failed")
-        return jsonify({"ok": False, "error": str(e)}), 500
-    return jsonify({"ok": True, "candidates": rows, "count": len(rows)})
 
 
 @app.post("/api/md/ema21/bootstrap")

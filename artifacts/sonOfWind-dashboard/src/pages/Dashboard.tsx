@@ -132,7 +132,6 @@ export default function DashboardPage() {
   const [expiry, setExpiry] = useState<string>(() => fallbackExpiryRows(defaultIndex)[0]?.label ?? "");
   const [expiryApi, setExpiryApi] = useState<string>(() => fallbackExpiryRows(defaultIndex)[0]?.api ?? "");
   const [strikeFocus, setStrikeFocus] = useState<number | null>(null);
-  const [range, setRange] = useState<number>(1); // UI filter only
   const [wings, setWings] = useState<number>(12); // ATM ±12 — enough for ~100 hunt, not the full 45-wing chain
   const [expiryFetchError, setExpiryFetchError] = useState<string | null>(null);
   const [chain, setChain] = useState<ChainResolved | null>(null);
@@ -175,7 +174,6 @@ export default function DashboardPage() {
 
   useEffect(() => {
     setStrikeFocus(null);
-    setRange(1);
     setWings(12);
     const fb = fallbackExpiryRows(index);
     setExpiryRows(fb);
@@ -331,18 +329,7 @@ export default function DashboardPage() {
           </div>
           <div className="flex-1 flex flex-col overflow-hidden min-w-0">
             <div className="flex flex-1 flex-col min-h-0 overflow-hidden">
-              <OptionsChain
-                index={index}
-                resolved={chain}
-                error={chainError}
-                range={range}
-                onRangeChange={setRange}
-                selectedStrike={strikeFocus}
-                onStrikeSelect={(s) => setStrikeFocus((prev) => (prev === s ? null : s))}
-                expiryRows={expiryRows}
-                expiry={expiry}
-                onExpiryChange={handleExpiryChange}
-              />
+              <OptionsChain index={index} />
             </div>
           </div>
         </div>

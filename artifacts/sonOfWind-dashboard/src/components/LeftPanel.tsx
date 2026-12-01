@@ -6,7 +6,6 @@ import { subscribeMdTouchline } from "@/lib/mdRegistry";
 import { useLiveLtp, peekLiveLtp } from "@/context/LiveLtpContext";
 import { toast } from "@/hooks/use-toast";
 import { fmtInrShort, fmtMtm } from "@/lib/formatNumber";
-import { EV_MTM_FLAT } from "@/lib/niftySnakeRules";
 
 const MTM_STAR_COUNT = 6;
 const MTM_ARM_KEY = "sow_mtm_arm_v1";
@@ -327,7 +326,6 @@ export default function LeftPanel() {
     mtmExitBusyRef.current = true;
     setMtmExitBusy(true);
     try {
-      window.dispatchEvent(new CustomEvent(EV_MTM_FLAT));
       const r = (await apiFetch("/api/ix/exit_open_positions", {
         method: "POST",
         body: JSON.stringify({ percent: 100 }),
