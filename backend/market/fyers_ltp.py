@@ -829,7 +829,7 @@ class FyersLtpFeed:
             self._started = True
 
         def loop() -> None:
-            while not stop.wait(5.0):
+            while not stop.wait(2.0):
                 try:
                     self._poll_quotes_once()
                 except Exception as e:
@@ -857,6 +857,15 @@ class FyersLtpFeed:
         socket_alive = self._ws is not None and (now - self._last_ws_rx) < _QUOTES_FALLBACK_SEC
         # A socket that keeps echoing the same index print must not hide a live quote.
         stale_px = 12.0
+        # CE/PE go quiet while the index socket stays up. Refresh those in 2s, not 12.
+        option_stale = 2.0
+
+        def _quiet_after(sym: str) -> float:
+            bare = sym.split(":")[-1]
+            if bare.endswith("CE") or bare.endswith("PE"):
+                return option_stale
+            return stale_px
+
         with self._lock:
             topbar = dict(self._want_topbar)
             pinned = dict(self._want_pinned)
@@ -867,7 +876,7 @@ class FyersLtpFeed:
         if socket_alive:
             for sym, pair in anchors.items():
                 changed = self._last_px_change.get(sym, 0.0)
-                if changed <= 0 or now - changed >= stale_px:
+                if changed <= 0 or now - changed >= _quiet_after(sym):
                     need[sym] = pair
             # Index ticks keep the socket "alive" while option symbols stop.
             # Refresh the quiet ones or Flip's CE/PE stay on the last print.
@@ -876,14 +885,16 @@ class FyersLtpFeed:
                 if sym in need:
                     continue
                 changed = self._last_px_change.get(sym, 0.0)
-                if changed <= 0 or now - changed >= stale_px:
+                if changed <= 0 or now - changed >= _quiet_after(sym):
                     quiet.append((changed, sym, pair))
             quiet.sort()
             for _changed, sym, pair in quiet:
                 need[sym] = pair
                 if len(need) >= 40:
                     break
-            if not need or now - self._last_rest_poll < stale_px:
+            option_due = any(sym.split(":")[-1].endswith(("CE", "PE")) for sym in need)
+            gap = option_stale if option_due else stale_px
+            if not need or now - self._last_rest_poll < gap:
                 return
         else:
             if now - self._last_rest_poll < _QUOTES_FALLBACK_SEC:
@@ -958,7 +969,9 @@ class FyersLtpFeed:
             # A socket print that actually changed the price wins.
             # The same repeated print must not block a newer quote.
             changed = self._last_px_change.get(sym, 0.0)
-            if changed > 0 and time.monotonic() - changed < 8.0:
+            bare = sym.split(":")[-1]
+            hold = 2.0 if bare.endswith("CE") or bare.endswith("PE") else 8.0
+            if changed > 0 and time.monotonic() - changed < hold:
                 continue
             tid, seg = pair
             now_px = time.monotonic()

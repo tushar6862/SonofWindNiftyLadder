@@ -722,7 +722,7 @@ export function LiveLtpProvider({ children }: { children: ReactNode }) {
         if (fyersLtp && ltpFastRaw != null) {
           if (fyersRest) {
             const age = socketPrintAgeMs(id);
-            if (age != null && age < FYERS_OWNS_MS) return;
+            if (age != null && age < SOCKET_LTP_BEATS_REST_MS) return;
           }
           const fyersTs =
             typeof t.exchange_ts === "number" && t.exchange_ts > 1e9

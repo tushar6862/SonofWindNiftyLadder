@@ -253,26 +253,35 @@ export default function DashboardPage() {
         await mdStartOnce();
         // Guard: after index switch, expiryRows updates async; don't resolve using stale expiry token.
         if (!selectedExpiryApi) return;
-        const raw = (await apiFetch("/api/chain/resolve", {
-          method: "POST",
-          body: JSON.stringify({ index, expiry: selectedExpiryApi, wings }),
-        })) as ChainResolveResponse;
-
+        const paint = async (wingsNow: number, fast: boolean) => {
+          const raw = (await apiFetch("/api/chain/resolve", {
+            method: "POST",
+            body: JSON.stringify({ index, expiry: selectedExpiryApi, wings: wingsNow, fast }),
+          })) as ChainResolveResponse;
+          if (cancelled) return false;
+          if (!raw.ok) {
+            setChainError(raw.error || "Chain resolve failed");
+            return false;
+          }
+          setChainError(null);
+          setChain(raw);
+          seedChainSpotFromResolve(raw);
+          try {
+            await subscribeMdTouchline(spotInstrumentsFromChain(raw), () => cancelled, { force: true });
+          } catch (subErr: unknown) {
+            if (!cancelled) setSubscribeError(subErr instanceof Error ? subErr.message : String(subErr));
+          }
+          return true;
+        };
+        const quick = 1;
+        const painted = await paint(quick, true);
         if (cancelled) return;
-
-        if (!raw.ok) {
-          setChainError(raw.error || "Chain resolve failed");
+        if (!painted) {
+          await paint(wings, false);
           return;
         }
-
-        setChain(raw);
-        seedChainSpotFromResolve(raw);
-
-        try {
-          await subscribeMdTouchline(spotInstrumentsFromChain(raw), () => cancelled, { force: true });
-        } catch (subErr: unknown) {
-          if (!cancelled) setSubscribeError(subErr instanceof Error ? subErr.message : String(subErr));
-        }
+        if (wings <= quick) return;
+        await paint(wings, false);
       } catch (e: unknown) {
         if (!cancelled) setChainError(e instanceof Error ? e.message : String(e));
       }

@@ -20,6 +20,8 @@ export const FLIP = {
   longPullPct: 5,
   otmPremium: 70,
   maxDailyLoss: 5000,
+  /** Combined CE+PE loss that books the card. 1 lot is 2500, 2 lots is 5000. */
+  slPerLot: 2500,
   dailyTarget: 15000,
   slipLow: 0.2,
   slipHigh: 0.4,
@@ -159,6 +161,34 @@ export function bothQuoted(ce: number | null | undefined, pe: number | null | un
   return typeof ce === "number" && ce > 0 && typeof pe === "number" && pe > 0;
 }
 
+export type QuoteHold = { px: number; pending: number | null; pendingAt: number };
+
+/**
+ * A single print far from the last good price is not the mark and does not move the trail.
+ * The same price again, after confirmMs, is a real move.
+ * 320 to 281.5 is the +2500 spike on 1 Nifty lot. It stays 320 until that print holds.
+ */
+export function confirmQuote(
+  held: QuoteHold | null,
+  next: number | null,
+  now: number,
+  jumpPct = 10,
+  confirmMs = 400,
+): { held: QuoteHold | null; px: number | null } {
+  if (next == null || !(next > 0) || !Number.isFinite(next)) return { held, px: null };
+  if (!held || !(held.px > 0)) return { held: { px: next, pending: null, pendingAt: 0 }, px: next };
+  const jump = Math.abs(next - held.px) / held.px;
+  if (jump <= jumpPct / 100 + 1e-9) return { held: { px: next, pending: null, pendingAt: 0 }, px: next };
+  const pending = held.pending;
+  const same =
+    pending != null && pending > 0 && Math.abs(next - pending) / pending <= 0.02;
+  if (same && now - held.pendingAt >= confirmMs) return { held: { px: next, pending: null, pendingAt: 0 }, px: next };
+  return {
+    held: { px: held.px, pending: next, pendingAt: same ? held.pendingAt : now },
+    px: held.px,
+  };
+}
+
 export function triggerPx(trailLow: number, triggerPct: number): number {
   return round2(trailLow * (1 + triggerPct / 100));
 }
@@ -259,6 +289,20 @@ export function entryDue(
   const fire = parseEntryClock(timer);
   if (fire == null) return false;
   return clock.hour * 3600 + clock.minute * 60 + clock.second >= fire;
+}
+
+/**
+ * Milliseconds until the timer's minute in IST.
+ * 0 once that second has started, so a START left armed sells at 09:15:00, not a few seconds later.
+ */
+export function msUntilEntry(now: Date, timer: string): number | null {
+  const fire = parseEntryClock(timer);
+  if (fire == null) return null;
+  const clock = istNow(now);
+  const nowSecs = clock.hour * 3600 + clock.minute * 60 + clock.second;
+  const remain = fire - nowSecs;
+  if (remain <= 0) return 0;
+  return remain * 1000 - now.getMilliseconds();
 }
 
 /**
@@ -457,6 +501,31 @@ export function liveLockLevels(params: FlipLockParams, lots: number) {
   };
 }
 
+/** Default loss stop for the lots box. 1 lot is 2500, 2 lots is 5000. */
+export function defaultSlMtm(lots: number): number {
+  const n = Number.isFinite(lots) && lots > 0 ? lots : FLIP.lots;
+  return FLIP.slPerLot * n;
+}
+
+/** The SL box is a positive rupee loss. Zero and blank do not arm a stop. */
+export function parseSlMtm(text: string): number | null {
+  const raw = text.trim();
+  if (!/^\d+(\.\d{1,2})?$/.test(raw)) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0 || n > 10_000_000) return null;
+  return n;
+}
+
+/**
+ * Books only when combined trade MTM is a loss at least as deep as the box.
+ * A profit, a smaller loss, or a missing price stays open.
+ */
+export function slMtmHit(mtm: number | null, sl: number): boolean {
+  if (mtm == null || !Number.isFinite(mtm)) return false;
+  if (!(sl > 0) || !Number.isFinite(sl)) return false;
+  return mtm <= -sl;
+}
+
 export type ProfitLockStep = {
   floor: number;
   peak: number | null;
@@ -532,6 +601,18 @@ export function assertFlipRules(): void {
     throw new Error("quote");
   }
   if (!bothQuoted(1, 1) || bothQuoted(1, 0) || bothQuoted(null, 1)) throw new Error("both quotes");
+  const first = confirmQuote(null, 320, 0);
+  if (first.px !== 320) throw new Error("first print is the mark");
+  const small = confirmQuote(first.held, 308.2, 200);
+  if (small.px !== 308.2) throw new Error("a real 767 move is used at once");
+  const spike = confirmQuote(first.held, 281.5, 1_000);
+  if (spike.px !== 320 || spike.held?.pending !== 281.5) throw new Error("a 2500 spike does not become the mark");
+  const still = confirmQuote(spike.held, 281.5, 1_200);
+  if (still.px !== 320) throw new Error("the spike must hold before it is used");
+  const real = confirmQuote(spike.held, 281.5, 1_400);
+  if (real.px !== 281.5) throw new Error("a spike that holds is then the mark");
+  const cameBack = confirmQuote(spike.held, 310, 1_100);
+  if (cameBack.px !== 310) throw new Error("the real price is used and the spike is not");
   const saveOk = parseFlipTrigger("7");
   const saveHi = parseFlipTrigger("15");
   if (!saveOk.ok || saveOk.trigger !== 7 || !saveHi.ok || saveHi.trigger !== 15) throw new Error("save 7 to 15");
@@ -603,6 +684,12 @@ export function assertFlipRules(): void {
   if (!shouldBookLong(123.5, 123.5) || shouldBookLong(123.51, 123.5) || shouldBookLong(100, null)) {
     throw new Error("long books on the pullback");
   }
+  if (defaultSlMtm(1) !== 2500 || defaultSlMtm(2) !== 5000) throw new Error("sl mtm is 2500 per lot");
+  if (parseSlMtm("2500") !== 2500 || parseSlMtm("0") != null || parseSlMtm("") != null) throw new Error("sl box");
+  if (!slMtmHit(-2500, 2500) || slMtmHit(-2499.99, 2500) || slMtmHit(2500, 2500) || slMtmHit(null, 2500) || slMtmHit(-5000, 0)) {
+    throw new Error("sl books only a loss at the box");
+  }
+  if (!slMtmHit(-5000, 5000) || slMtmHit(-4999, 5000)) throw new Error("2 lots book at 5000");
   if (dayHaltTick(-5000) !== null || dayHaltTick(-20000) !== null) throw new Error("a loss does not close the day");
   if (dayHaltTick(14999) !== null || dayHaltTick(15000) !== "target") throw new Error("day target");
   if (parseEntryClock("09:15") !== 9 * 3600 + 15 * 60 || parseEntryClock("9:05") !== 9 * 3600 + 5 * 60) {
@@ -614,6 +701,11 @@ export function assertFlipRules(): void {
   const morning = { hour: 9, minute: 13, second: 0 };
   const open = { hour: 9, minute: 15, second: 0 };
   if (entryDue(morning, "timer", "09:15") || !entryDue(open, "timer", "09:15")) throw new Error("timer waits until the set time");
+  const beforeBell = new Date("2026-12-02T03:44:59.200Z");
+  const onBell = new Date("2026-12-02T03:45:00.050Z");
+  if (msUntilEntry(beforeBell, "09:15") !== 800) throw new Error("timer arms for the set second");
+  if (msUntilEntry(onBell, "09:15") !== 0) throw new Error("timer is due at the set second");
+  if (msUntilEntry(beforeBell, "bad") !== null) throw new Error("timer delay needs a clock");
   if (!entryDue(morning, "normal", "09:15")) throw new Error("normal sells before the timer");
   if (entryDue({ hour: 15, minute: 15, second: 0 }, "normal", "09:15")) throw new Error("15:15 blocks a new sell");
   if (dayHaltTick(null) !== null) throw new Error("a missing day price does not exit");

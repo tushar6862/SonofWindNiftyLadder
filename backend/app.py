@@ -1301,6 +1301,43 @@ def _gather_broker_expiries(cli: Any, index_key: str) -> tuple[list[str], list[s
     return broker_expiries, expiry_fetch_notes
 
 
+_EXPIRY_CACHE: dict[str, tuple[float, list[str], list[str]]] = {}
+_EXPIRY_LOCK = threading.Lock()
+_RESOLVE_CACHE: dict[tuple[str, str, str, int], tuple[float, dict[str, Any]]] = {}
+_RESOLVE_LOCK = threading.Lock()
+_EXPIRY_TTL_S = 60.0
+_RESOLVE_TTL_S = 45.0
+
+
+def _gather_broker_expiries_cached(cli: Any, index_key: str) -> tuple[list[str], list[str]]:
+    """One broker expiry fetch per minute. Login hits this from the desk and the flip tab together."""
+    now = time.time()
+    with _EXPIRY_LOCK:
+        hit = _EXPIRY_CACHE.get(index_key)
+        if hit and hit[1] and now - hit[0] < _EXPIRY_TTL_S:
+            return hit[1], hit[2]
+        rows, notes = _gather_broker_expiries(cli, index_key)
+        if rows:
+            _EXPIRY_CACHE[index_key] = (time.time(), rows, notes)
+        return rows, notes
+
+
+def _chain_cache_get(key: tuple[str, str, str, int]) -> dict[str, Any] | None:
+    now = time.time()
+    with _RESOLVE_LOCK:
+        hit = _RESOLVE_CACHE.get(key)
+        if hit and hit[1].get("instrumentMap") and now - hit[0] < _RESOLVE_TTL_S:
+            return hit[1]
+    return None
+
+
+def _chain_cache_put(key: tuple[str, str, str, int], payload: dict[str, Any]) -> None:
+    if not payload.get("instrumentMap"):
+        return
+    with _RESOLVE_LOCK:
+        _RESOLVE_CACHE[key] = (time.time(), payload)
+
+
 _MONTH_ORDER = {
     "JAN": 1,
     "FEB": 2,
@@ -1382,6 +1419,23 @@ def _expiries_to_sorted_rows(broker_tokens: list[str]) -> list[dict[str, str]]:
             break
     ordered = ordered[start : start + 3]
     return [{"label": lbl, "api": pair[1]} for lbl, pair in ordered]
+
+
+def _nearest_listed_expiry(broker_expiries: list[str]) -> dict[str, str] | None:
+    """Nearest expiry on or after today, skipping Saturday and Sunday contracts."""
+    rows = _expiries_to_sorted_rows(broker_expiries)
+    for row in rows:
+        sk = _expiry_token_sort_key(str(row.get("label") or "")) or _expiry_token_sort_key(str(row.get("api") or ""))
+        if sk is None:
+            continue
+        try:
+            weekend = datetime(sk[0], sk[1], sk[2]).weekday() >= 5
+        except ValueError:
+            continue
+        if weekend:
+            continue
+        return row
+    return rows[0] if rows else None
 
 
 def _sensex_md_probe_triples(opt_seg: int, series: str, symbol: str) -> list[tuple[int, str, str]]:
@@ -1680,7 +1734,7 @@ def chain_expiries():
         return jsonify({"ok": False, "error": str(e)}), 400
 
     cli = _MD_STREAMER.rest_client()
-    broker_expiries, notes = _gather_broker_expiries(cli, index_key)
+    broker_expiries, notes = _gather_broker_expiries_cached(cli, index_key)
 
     strike_raw = data.get("strike")
     opt_seg_raw = data.get("optionSegment")
@@ -1735,6 +1789,7 @@ def chain_resolve():
 
     data = request.get_json(silent=True) or {}
     skip_notify = bool(data.get("skipNotify") or data.get("skip_notify"))
+    fast = bool(data.get("fast"))
     index_key = str(data.get("index") or "").strip().upper()
     expiry_label = _normalize_expiry_label(str(data.get("expiry") or data.get("expiryLabel") or ""))
     # This endpoint can become very slow (each strike triggers 2 REST calls). Keep it bounded.
@@ -1775,13 +1830,24 @@ def chain_resolve():
     except Exception:
         prev_timeout = getattr(cli, "timeout_s", prev_timeout)
 
-    broker_expiries, expiry_fetch_notes = _gather_broker_expiries(cli, index_key)
+    broker_expiries, expiry_fetch_notes = _gather_broker_expiries_cached(cli, index_key)
 
     expiry_primary: str | None = None
-    if expiry_label and broker_expiries:
+    if not expiry_label and broker_expiries:
+        nearest_row = _nearest_listed_expiry(broker_expiries)
+        nearest = [nearest_row] if nearest_row else []
+        if nearest:
+            expiry_label = str(nearest[0].get("label") or "")
+            expiry_primary = str(nearest[0].get("api") or "") or None
+    if expiry_label and broker_expiries and not expiry_primary:
         expiry_primary = pick_expiry_for_label(expiry_label, broker_expiries)
-    elif broker_expiries:
+    elif broker_expiries and not expiry_primary:
         expiry_primary = broker_expiries[0]
+
+    if expiry_primary:
+        cached_chain = _chain_cache_get((username, index_key, str(expiry_primary), int(wings)))
+        if cached_chain is not None:
+            return jsonify(cached_chain)
 
     synth = _synthetic_expiry_token(expiry_label) if expiry_label else None
     if not expiry_primary:
@@ -1808,10 +1874,12 @@ def chain_resolve():
     )
 
     # Ensure Instruments Master cache exists (best-effort). Fast path when optionSymbol REST is slow/rejected.
-    if index_key == "SENSEX":
-        _ensure_master_cache_today(cli, segments=["BSEFO", "NSEFO"])
-    elif index_key in ("NIFTY", "BANKNIFTY"):
-        _ensure_master_cache_today(cli, segments=["NSEFO", "NSECM"])
+    # A fast ATM request must not wait on a full master download.
+    if not fast:
+        if index_key == "SENSEX":
+            _ensure_master_cache_today(cli, segments=["BSEFO", "NSEFO"])
+        elif index_key in ("NIFTY", "BANKNIFTY"):
+            _ensure_master_cache_today(cli, segments=["NSEFO", "NSECM"])
 
     probes = normalize_spot_probes(spec)
     discover_hint = index_key if bool(spec.get("spot_discovery", True)) else None
@@ -1901,26 +1969,28 @@ def chain_resolve():
         spot_day_high_o, spot_day_low_o = spot_day_low_o, spot_day_high_o
 
     # India VIX: sockets often omit Close/Open → TopBar Δ/% stays blank unless we hydrate from REST.
+    # The fast chain used by the flip tab skips this so ATM prices are not stuck behind four quote calls.
     vix_prev_close_o: float | None = None
     vix_day_open_o: float | None = None
-    try:
-        _vinst = [{"exchangeSegment": int(VIX_SEGMENT_ID), "exchangeInstrumentID": int(VIX_INSTRUMENT_ID)}]
-        for _vc in (1504, 1502, 1501, 1512):
-            if _budget_exceeded():
-                break
-            try:
-                _vr = cli.get_quote(_vinst, int(_vc))
-                _vpc, _vpct, _vop, _vh, _vl = quote_spot_anchor_fields_from_response(_vr)
-                if vix_prev_close_o is None and _vpc is not None and float(_vpc) > 0:
-                    vix_prev_close_o = float(_vpc)
-                if vix_day_open_o is None and _vop is not None and float(_vop) > 0:
-                    vix_day_open_o = float(_vop)
-                if vix_prev_close_o is not None and vix_day_open_o is not None:
+    if not fast:
+        try:
+            _vinst = [{"exchangeSegment": int(VIX_SEGMENT_ID), "exchangeInstrumentID": int(VIX_INSTRUMENT_ID)}]
+            for _vc in (1504, 1502, 1501, 1512):
+                if _budget_exceeded():
                     break
-            except Exception:
-                continue
-    except Exception:
-        pass
+                try:
+                    _vr = cli.get_quote(_vinst, int(_vc))
+                    _vpc, _vpct, _vop, _vh, _vl = quote_spot_anchor_fields_from_response(_vr)
+                    if vix_prev_close_o is None and _vpc is not None and float(_vpc) > 0:
+                        vix_prev_close_o = float(_vpc)
+                    if vix_day_open_o is None and _vop is not None and float(_vop) > 0:
+                        vix_day_open_o = float(_vop)
+                    if vix_prev_close_o is not None and vix_day_open_o is not None:
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
 
     # Retry master fast-path now that ATM strike is known (works for NSE indices too).
     try:
@@ -1979,6 +2049,7 @@ def chain_resolve():
                     notify_chain_resolved(payload_ok, username)
                 except Exception:
                     pass
+            _chain_cache_put((username, index_key, str(expiry_primary), int(wings)), payload_ok)
             return jsonify(payload_ok)
     except Exception:
         pass
@@ -2282,6 +2353,7 @@ def chain_resolve():
         except Exception:
             pass
 
+    _chain_cache_put((username, index_key, str(expiry_primary), int(wings)), payload_ok)
     return jsonify(payload_ok)
 
 
