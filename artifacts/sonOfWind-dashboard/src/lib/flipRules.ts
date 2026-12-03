@@ -135,10 +135,27 @@ export function stageAtm(spot: number, step = FLIP.strikeStep): number | null {
   return Math.round(spot / step) * step;
 }
 
-/** Keep the staged ATM while the live spot is within 60 points. Past that, round the live spot. */
+/** Keep the staged ATM while the reference is within 60 points. Past that, round the reference. */
 export function entryStrike(stagedAtm: number, liveSpot: number, step = FLIP.strikeStep): number {
   if (Math.abs(liveSpot - stagedAtm) <= FLIP.gapKeep) return stagedAtm;
   return Math.round(liveSpot / step) * step;
+}
+
+/**
+ * Cycle strike. Synthetic = staged ATM + CE − PE when both premiums are live.
+ * Inside 60 points the staged ATM stays. Outside, the synthetic is rounded to 50.
+ * With no synthetic, the same 60-point rule uses the live spot.
+ */
+export function cycleStrike(
+  stagedAtm: number,
+  spot: number | null,
+  ce: number | null,
+  pe: number | null,
+): number {
+  const synth = ce != null && pe != null ? syntheticFuture(stagedAtm, ce, pe) : null;
+  if (synth != null) return entryStrike(stagedAtm, synth);
+  if (spot != null && Number.isFinite(spot) && spot > 0) return entryStrike(stagedAtm, spot);
+  return stagedAtm;
 }
 
 export function atmBracket(atm: number, step = FLIP.strikeStep): [number, number, number] {
@@ -174,7 +191,8 @@ export function markJumpPoints(qty: number, rupees = MARK_TICK_RUPEES): number {
 
 /**
  * A single print far from the last good price is not the mark and does not move the trail.
- * The same price again, after confirmMs, is a real move.
+ * If the price is still away after confirmMs, the latest print becomes the mark even when it keeps ticking.
+ * A one-tick spike that comes back inside the band is dropped.
  * 320 to 281.5 is the +2500 spike on 1 Nifty lot. It stays 320 until that print holds.
  * maxPoints catches a jump that is still under jumpPct but is thousands of rupees on the qty.
  */
@@ -192,14 +210,9 @@ export function confirmQuote(
   const points = Math.abs(next - held.px);
   const far = jump > jumpPct / 100 + 1e-9 || points > maxPoints + 1e-9;
   if (!far) return { held: { px: next, pending: null, pendingAt: 0 }, px: next };
-  const pending = held.pending;
-  const same =
-    pending != null && pending > 0 && Math.abs(next - pending) / pending <= 0.02;
-  if (same && now - held.pendingAt >= confirmMs) return { held: { px: next, pending: null, pendingAt: 0 }, px: next };
-  return {
-    held: { px: held.px, pending: next, pendingAt: same ? held.pendingAt : now },
-    px: held.px,
-  };
+  const started = held.pending != null ? held.pendingAt : now;
+  if (held.pending != null && now - started >= confirmMs) return { held: { px: next, pending: null, pendingAt: 0 }, px: next };
+  return { held: { px: held.px, pending: next, pendingAt: started }, px: held.px };
 }
 
 export type MtmHold = { mtm: number; pending: number | null; pendingAt: number };
@@ -218,13 +231,9 @@ export function confirmMtm(
   if (next == null || !Number.isFinite(next)) return { held, mtm: null };
   if (!held || !Number.isFinite(held.mtm)) return { held: { mtm: next, pending: null, pendingAt: 0 }, mtm: next };
   if (Math.abs(next - held.mtm) <= jump + 1e-9) return { held: { mtm: next, pending: null, pendingAt: 0 }, mtm: next };
-  const pending = held.pending;
-  const same = pending != null && Number.isFinite(pending) && Math.abs(next - pending) <= Math.max(50, jump * 0.15);
-  if (same && now - held.pendingAt >= confirmMs) return { held: { mtm: next, pending: null, pendingAt: 0 }, mtm: next };
-  return {
-    held: { mtm: held.mtm, pending: next, pendingAt: same ? held.pendingAt : now },
-    mtm: held.mtm,
-  };
+  const started = held.pending != null ? held.pendingAt : now;
+  if (held.pending != null && now - started >= confirmMs) return { held: { mtm: next, pending: null, pendingAt: 0 }, mtm: next };
+  return { held: { mtm: held.mtm, pending: next, pendingAt: started }, mtm: held.mtm };
 }
 
 export function triggerPx(trailLow: number, triggerPct: number): number {
@@ -268,11 +277,17 @@ export function splitFlipSell(longQty: number, filledQty: number): { cover: numb
   return { cover: split.cover, shortQty: split.longQty, longLeft: split.shortLeft };
 }
 
-/** Trailing high stays empty until the long is 15% above its buy. After that it only rises. */
-export function nextLongTrail(buyAvg: number, trailHigh: number | null, ltp: number): number | null {
+/** Trailing high stays empty until the long is the flip-trigger percent above its buy. After that it only rises. */
+export function nextLongTrail(
+  buyAvg: number,
+  trailHigh: number | null,
+  ltp: number,
+  armPct = FLIP.longArmPct,
+): number | null {
   const held = trailHigh != null && trailHigh > 0 ? trailHigh : null;
   if (!(buyAvg > 0) || !(ltp > 0)) return held;
-  if (held == null && ltp < round2(buyAvg * (1 + FLIP.longArmPct / 100))) return null;
+  const arm = Number.isFinite(armPct) && armPct > 0 ? armPct : FLIP.longArmPct;
+  if (held == null && ltp < round2(buyAvg * (1 + arm / 100))) return null;
   return held == null ? ltp : Math.max(held, ltp);
 }
 
@@ -289,11 +304,22 @@ export function shouldBookLong(ltp: number | null, exitPx: number | null): boole
 export type DayHalt = "loss" | "target";
 export type FlipEntryMode = "timer" | "normal";
 
-/** Day target still closes the card. A loss does not. The next START is allowed after a loss. */
-export function dayHaltTick(dayMtm: number | null): DayHalt | null {
+/** Whole-book day line. Loss and target are rupees. Loss comes from the SL box. Target is ₹15,000 per lot. */
+export function dayHaltTick(
+  dayMtm: number | null,
+  lossLine = FLIP.maxDailyLoss,
+  targetLine = FLIP.dailyTarget,
+): DayHalt | null {
   if (dayMtm == null || !Number.isFinite(dayMtm)) return null;
-  if (dayMtm >= FLIP.dailyTarget) return "target";
+  if (lossLine > 0 && dayMtm <= -lossLine) return "loss";
+  if (targetLine > 0 && dayMtm >= targetLine) return "target";
   return null;
+}
+
+/** Five live ticks in a row. A missing reading breaks the run. */
+export function nextStreak(streak: number, hot: boolean): number {
+  if (!hot) return 0;
+  return streak + 1;
 }
 
 /** Timer clock is HH:MM, 24 hour. Seconds on the end are ignored. 09:15 is 33300 seconds. */
@@ -352,6 +378,7 @@ export function pickOtmStrike(
   side: FlipSide,
   anchor: number,
   target = FLIP.otmPremium,
+  skip: number | null = null,
 ): number | null {
   let best: { strike: number; dist: number } | null = null;
   for (const row of rows) {
@@ -363,6 +390,7 @@ export function pickOtmStrike(
       best != null &&
       Math.abs(dist - best.dist) <= 1e-9 &&
       (side === "CE" ? row.strike > best.strike : row.strike < best.strike);
+    if (skip != null && skip > 0 && row.strike === skip) continue;
     if (!best || dist < best.dist - 1e-9 || further) best = { strike: row.strike, dist };
   }
   return best?.strike ?? null;
@@ -612,6 +640,9 @@ export function assertFlipRules(): void {
   if (stageAtm(24326.4) !== 24350) throw new Error("stage round");
   if (entryStrike(24300, 24360) !== 24300) throw new Error("gap 60 keeps staged ATM");
   if (entryStrike(24300, 24361) !== 24350) throw new Error("gap past 60 rerounds");
+  if (cycleStrike(24300, 24320, 120.5, 110.25) !== 24300) throw new Error("synthetic inside 60 keeps the ATM");
+  if (cycleStrike(24300, 24320, 200, 100) !== 24400) throw new Error("synthetic past 60 rounds");
+  if (cycleStrike(24300, 24370, null, null) !== 24350) throw new Error("missing synthetic uses spot");
   const bracket = atmBracket(24300);
   if (bracket[0] !== 24250 || bracket[1] !== 24300 || bracket[2] !== 24350) throw new Error("bracket");
   if (syntheticFuture(24300, 120.5, 110.25) !== 24310.25) throw new Error("synthetic");
@@ -660,6 +691,8 @@ export function assertFlipRules(): void {
   if (rupeeWait.px !== 320) throw new Error("the 2000 tick must hold");
   const rupeeKept = confirmQuote(rupeeTwoK.held, 289, 1_200, 10, 1000, rupeeCap);
   if (rupeeKept.px !== 289) throw new Error("a 2000 move that holds is then the mark");
+  const rupeeDrift = confirmQuote(rupeeTwoK.held, 280, 1_200, 10, 1000, rupeeCap);
+  if (rupeeDrift.px !== 280) throw new Error("a price that keeps ticking is the mark after the hold");
   const mtmFit = confirmMtm(null, 767, 0);
   if (mtmFit.mtm !== 767) throw new Error("first mark is used");
   const mtmTwoK = confirmMtm(mtmFit.held, 2767, 100);
@@ -668,6 +701,8 @@ export function assertFlipRules(): void {
   if (mtmWait.mtm !== 767) throw new Error("the mark jump must hold a second");
   const mtmKept = confirmMtm(mtmTwoK.held, 2767, 1_100);
   if (mtmKept.mtm !== 2767) throw new Error("a mark jump that holds is then used");
+  const mtmDrift = confirmMtm(mtmTwoK.held, 2500, 1_100);
+  if (mtmDrift.mtm !== 2500) throw new Error("a mark that keeps moving is used after the hold");
   const mtmBack = confirmMtm(mtmTwoK.held, 800, 200);
   if (mtmBack.mtm !== 800) throw new Error("a normal mark replaces the ignored jump");
   const saveOk = parseFlipTrigger("7");
@@ -734,6 +769,8 @@ export function assertFlipRules(): void {
   if (sold.cover !== 130 || sold.shortQty !== 130 || sold.longLeft !== 0) throw new Error("reversal sell splits 2x");
   if (nextLongTrail(100, null, 114.99) !== null) throw new Error("long trail waits for +15 percent");
   if (nextLongTrail(100, null, 115) !== 115) throw new Error("long trail arms at +15 percent");
+  if (nextLongTrail(100, null, 109.99, 10) !== null) throw new Error("a 10 percent box waits for +10");
+  if (nextLongTrail(100, null, 110, 10) !== 110) throw new Error("the flip trigger box arms the long");
   const armedHigh = nextLongTrail(100, 115, 130);
   if (armedHigh !== 130 || longExitPx(armedHigh) !== 123.5) throw new Error("trailing high rises and exits 5 percent under it");
   if (nextLongTrail(100, 130, 120) !== 130) throw new Error("trailing high does not fall");
@@ -747,8 +784,14 @@ export function assertFlipRules(): void {
     throw new Error("sl books only a loss at the box");
   }
   if (!slMtmHit(-5000, 5000) || slMtmHit(-4999, 5000)) throw new Error("2 lots book at 5000");
-  if (dayHaltTick(-5000) !== null || dayHaltTick(-20000) !== null) throw new Error("a loss does not close the day");
+  if (dayHaltTick(-4999) !== null || dayHaltTick(-5000) !== "loss" || dayHaltTick(-20000) !== "loss") {
+    throw new Error("day loss uses the loss line");
+  }
   if (dayHaltTick(14999) !== null || dayHaltTick(15000) !== "target") throw new Error("day target");
+  if (dayHaltTick(-2500, 2500, 15000) !== "loss") throw new Error("1 lot day loss is the SL box");
+  if (dayHaltTick(30000, 5000, 30000) !== "target") throw new Error("day target scales by the lots passed in");
+  if (nextStreak(0, false) !== 0 || nextStreak(4, false) !== 0) throw new Error("a quiet tick clears the streak");
+  if (nextStreak(0, true) !== 1 || nextStreak(4, true) !== 5) throw new Error("five live ticks arm the exit");
   if (parseEntryClock("09:15") !== 9 * 3600 + 15 * 60 || parseEntryClock("9:05") !== 9 * 3600 + 5 * 60) {
     throw new Error("entry clock");
   }
@@ -790,6 +833,18 @@ export function assertFlipRules(): void {
   );
   if (putOtm !== 25000) throw new Error("PE OTM nearest 70 and below the anchor");
   if (pickOtmStrike([{ strike: 25200, px: 70 }], "CE", 25200) !== null) throw new Error("the anchor itself is not OTM");
+  const skipped = pickOtmStrike(
+    [
+      { strike: 24350, px: 71 },
+      { strike: 24400, px: 70 },
+      { strike: 24450, px: 40 },
+    ],
+    "CE",
+    24310,
+    FLIP.otmPremium,
+    24400,
+  );
+  if (skipped !== 24350) throw new Error("OTM skips the closed strike and stays above spot");
   if (flipStateName("short", "short") !== "STATE_A_SIDEWAYS") throw new Error("sideways");
   if (flipStateName("long", "short") !== "STATE_B_BULLISH") throw new Error("bullish");
   if (flipStateName("short", "long") !== "STATE_C_BEARISH") throw new Error("bearish");

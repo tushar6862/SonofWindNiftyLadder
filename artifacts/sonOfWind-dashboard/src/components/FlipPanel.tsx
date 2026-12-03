@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { ChainResolved, ChainResolveResponse } from "@/types/market";
-import { fyersPrintFresh, peekFyersWsLtp, peekLiveLtp, seedRestLtp, subscribeLiveLtp } from "@/context/LiveLtpContext";
+import { fyersPrintAgeMs, peekFyersWsLtp, peekLiveLtp, peekLiveTick, seedRestLtp, socketPrintAgeMs, subscribeLiveLtp } from "@/context/LiveLtpContext";
 import { setHotFocus } from "@/lib/hotFocus";
 import { fmtPnl, fmtPrice, fmtQty } from "@/lib/formatNumber";
 import { apiFetch } from "@/lib/backend";
@@ -18,15 +18,15 @@ import {
   clockPhase,
   confirmMtm,
   confirmQuote,
-  dayHaltTick,
+  cycleStrike,
   markJumpPoints,
   defaultFlipLock,
   defaultSlMtm,
   draftFromLock,
   entryClockDraft,
   entryDue,
-  entryStrike,
   msUntilEntry,
+  nextStreak,
   FLIP,
   MARK_TICK_RUPEES,
   flipBuyQuantity,
@@ -166,8 +166,10 @@ type SessionStore = {
   venue: FlipVenue;
   entryMode: FlipEntryMode;
   entryClock: string;
-  /** Positive rupees. The card books when combined trade MTM reaches the negative of this. */
+  /** Positive rupees for the whole book: the SL per lot times the lots box. */
   slMtm: number;
+  /** The SL box is rupees per lot. The book uses this times the lots box. */
+  slPerLot: number;
   logs: FlipLog[];
   logId: number;
 };
@@ -181,6 +183,7 @@ function emptyStore(
   entryMode: FlipEntryMode = "timer",
   entryClock = "09:15",
   slMtm: number = defaultSlMtm(lots),
+  slPerLot: number = FLIP.slPerLot,
 ): SessionStore {
   return {
     sessionDate: today,
@@ -203,6 +206,7 @@ function emptyStore(
     entryMode,
     entryClock,
     slMtm: parseSlMtm(String(slMtm)) ?? defaultSlMtm(lots),
+    slPerLot,
     logs: [],
     logId: 1,
   };
@@ -271,9 +275,27 @@ function heldCross(key: string, hot: boolean, holdMs = ARM_MS): boolean {
   return now - at >= holdMs;
 }
 
+function quoteAgeMs(iid: number): number | null {
+  const tick = peekLiveTick(iid);
+  if (tick && tick.ltpAt > 0) return performance.now() - tick.ltpAt;
+  const ages = [fyersPrintAgeMs(iid), socketPrintAgeMs(iid)].filter((age): age is number => age != null);
+  if (!ages.length) return null;
+  return Math.min(...ages);
+}
+
+/** A price that has not printed for 3 seconds is stuck. It cannot set a target or book the trade. */
+function quotesAreLive(ids: number[]): boolean {
+  return ids.every((id) => {
+    const age = quoteAgeMs(id);
+    return age == null || age <= 3_000;
+  });
+}
+
 function rawQuote(iid: number): number | null {
   if (!(iid > 0)) return null;
-  if (fyersPrintFresh(iid)) {
+  const tick = peekLiveTick(iid);
+  const priceAge = tick && tick.ltpAt > 0 ? performance.now() - tick.ltpAt : Number.POSITIVE_INFINITY;
+  if (priceAge <= 2_000) {
     const ws = peekFyersWsLtp(iid);
     if (ws != null && ws > 0) {
       const px = tradableQuote(ws, true);
@@ -303,10 +325,10 @@ function stableOpenMtm(bookKey: string, open: number | null): number | null {
   return step.mtm;
 }
 
-/** Black tape can show the latest print. Orders still require livePrint. */
+/** The card shows the latest print. The order engine still uses the held price. */
 function displayPx(iid: number): number | null {
-  const live = livePrint(iid);
-  if (live != null) return live;
+  const raw = rawQuote(iid);
+  if (raw != null) return raw;
   const px = peekLiveLtp(iid);
   return typeof px === "number" && Number.isFinite(px) && px > 0 ? px : null;
 }
@@ -459,9 +481,15 @@ function loadStore(): SessionStore {
     const lots = lotsParsed.ok ? lotsParsed.lots : FLIP.lots;
     const entryMode: FlipEntryMode = parsed.entryMode === "normal" ? "normal" : "timer";
     const entryClock = parseEntryClock(String(parsed.entryClock ?? "09:15")) != null ? String(parsed.entryClock) : "09:15";
-    const slMtm = parseSlMtm(String(parsed.slMtm ?? "")) ?? defaultSlMtm(lots);
+    const savedSl = parseSlMtm(String(parsed.slMtm ?? ""));
+    const savedPer = parseSlMtm(String(parsed.slPerLot ?? ""));
+    const slPerLot =
+      savedPer ??
+      (savedSl != null && Math.abs(savedSl - defaultSlMtm(lots)) < 0.01 ? FLIP.slPerLot : savedSl) ??
+      FLIP.slPerLot;
+    const slMtm = Number(totalBox(slPerLot, lots));
     if (parsed.sessionDate !== clock.date) {
-      return emptyStore(clock.date, triggerPct, lock, lots, readVenue(parsed.venue, false), entryMode, entryClock, slMtm);
+      return emptyStore(clock.date, triggerPct, lock, lots, readVenue(parsed.venue, false), entryMode, entryClock, slMtm, slPerLot);
     }
     const legs = (Array.isArray(parsed.legs) ? parsed.legs : [])
       .map((row) => {
@@ -500,9 +528,10 @@ function loadStore(): SessionStore {
       rebalance: shut || halt != null ? null : readRebalance(parsed.rebalance),
       venue: readVenue(parsed.venue, legs.length > 0 || parsed.pairLock != null),
       entryMode,
-      entryClock,
-      slMtm,
-      logs: logs.slice(0, 80),
+    entryClock,
+    slMtm,
+    slPerLot,
+    logs: logs.slice(0, 80),
       logId: logs.reduce((max, row) => Math.max(max, row.id), 0) + 1,
     };
   } catch {
@@ -524,15 +553,6 @@ function totalBox(perLot: number, lots: number): string {
   const v = Math.round(perLot * n * 100) / 100;
   if (!Number.isFinite(v) || v <= 0) return "";
   return Number.isInteger(v) ? String(v) : v.toFixed(2);
-}
-
-function perLotFromTotal(text: string, lots: number): number | null {
-  if (!/^\d+(\.\d{1,2})?$/.test(text)) return null;
-  const total = Number(text);
-  const n = lots > 0 ? lots : 1;
-  if (!Number.isFinite(total) || total <= 0) return null;
-  const per = Math.round((total / n) * 100) / 100;
-  return per > 0 ? per : null;
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -593,6 +613,15 @@ function legQuoteMark(leg: OpenLeg): number | null {
   return longMark(leg.buyAvg, ltp, leg.qty);
 }
 
+/** Broker print with no hold. The profit lock uses this so a frozen quote cannot book a loss. */
+function rawLegMark(leg: OpenLeg): number | null {
+  const ltp = rawQuote(leg.iid);
+  if (ltp == null) return null;
+  if (leg.mode === "short") return shortMark(leg.sellFill, ltp, leg.qty);
+  if (leg.buyAvg == null) return null;
+  return longMark(leg.buyAvg, ltp, leg.qty);
+}
+
 /** Screen mark follows the last print. Orders still require a live print. */
 function screenMark(leg: OpenLeg): number | null {
   const ltp = displayPx(leg.iid);
@@ -617,9 +646,9 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const [lockParams, setLockParams] = useState<FlipLockParams>(initial.lock);
   const [lockDraft, setLockDraft] = useState<FlipLockDraft>(() => draftFromLock(initial.lock));
   const [moneyBoxes, setMoneyBoxes] = useState(() => ({
-    step1PerLot: totalBox(initial.lock.step1PerLot, initial.lots),
-    lockPerLot: totalBox(initial.lock.lockPerLot, initial.lots),
-    trailPerLot: totalBox(initial.lock.trailPerLot, initial.lots),
+    step1PerLot: String(initial.lock.step1PerLot),
+    lockPerLot: String(initial.lock.lockPerLot),
+    trailPerLot: String(initial.lock.trailPerLot),
   }));
   const [lockFloor, setLockFloor] = useState(initial.lockFloor);
   const [lockPeak, setLockPeak] = useState<number | null>(initial.lockPeak);
@@ -637,7 +666,8 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const [entryMode, setEntryMode] = useState<FlipEntryMode>(initial.entryMode);
   const [entryClock, setEntryClock] = useState(initial.entryClock);
   const [slMtm, setSlMtm] = useState(initial.slMtm);
-  const [draftSl, setDraftSl] = useState(String(initial.slMtm));
+  const [slPerLot, setSlPerLot] = useState(initial.slPerLot > 0 ? initial.slPerLot : FLIP.slPerLot);
+  const [draftSl, setDraftSl] = useState(String(initial.slPerLot > 0 ? initial.slPerLot : FLIP.slPerLot));
   const [logs, setLogs] = useState<FlipLog[]>(initial.logs);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
@@ -650,6 +680,9 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const floorRef = useRef(lockFloor);
   const floorUndoRef = useRef<{ at: number; high: number; floor: number; peak: number | null } | null>(null);
   const exitLeftRef = useRef<string | null>(null);
+  const strikeFreezeRef = useRef(false);
+  const dayStreakRef = useRef(0);
+  const slStreakRef = useRef(0);
   const peakRef = useRef(lockPeak);
   const openBookKeyRef = useRef("");
   const cycleBaseRef = useRef(cycleBase);
@@ -667,6 +700,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const entryModeRef = useRef(entryMode);
   const entryClockRef = useRef(entryClock);
   const slMtmRef = useRef(slMtm);
+  const slPerLotRef = useRef(slPerLot);
   /** A short that crossed together with the leg we just flipped. It must cool off before it can flip. */
   const flipHoldRef = useRef<FlipSide | null>(null);
   /** Sides already sent while the order book was rate-limited. A second sell would double the leg. */
@@ -700,6 +734,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   entryModeRef.current = entryMode;
   entryClockRef.current = entryClock;
   slMtmRef.current = slMtm;
+  slPerLotRef.current = slPerLot;
   loadedRef.current = loaded;
   indexRef.current = index;
   activeRef.current = active;
@@ -791,6 +826,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
       entryMode,
       entryClock,
       slMtm,
+      slPerLot,
       logs,
       logId: logIdRef.current,
     };
@@ -799,7 +835,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
     } catch {
       /* ignore quota */
     }
-  }, [triggerPct, lots, lockParams, lockFloor, lockPeak, cycleBase, legs, pairLock, stagedAtm, stagedSpot, realized, started, dayClosed, halt, rebalance, venue, entryMode, entryClock, slMtm, logs]);
+  }, [triggerPct, lots, lockParams, lockFloor, lockPeak, cycleBase, legs, pairLock, stagedAtm, stagedSpot, realized, started, dayClosed, halt, rebalance, venue, entryMode, entryClock, slMtm, slPerLot, logs]);
 
   useEffect(() => {
     const name = flipIndex(index);
@@ -1347,7 +1383,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         const quoteIid = job.side === "CE" ? row.ce : row.pe;
         quotes.push({ strike: strikeNo, px: livePrint(quoteIid) });
       }
-      strike = pickOtmStrike(quotes, job.side, job.anchor);
+      strike = pickOtmStrike(quotes, job.side, spotNow(book.chain) ?? shownSpot(book.chain) ?? job.anchor, FLIP.otmPremium, job.anchor);
       if (strike == null) {
         note("otm", `${job.side} OTM near ${FLIP.otmPremium} has no live quote. Sell waits.`, "info");
         return;
@@ -1431,6 +1467,9 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
       loadedRef.current = null;
       setLoaded(null);
       notedRef.current.clear();
+      strikeFreezeRef.current = false;
+      dayStreakRef.current = 0;
+      slStreakRef.current = 0;
       pushLog("New session. Card cleared.", "info");
       return;
     }
@@ -1493,7 +1532,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
           continue;
         }
         if (leg.mode !== "long" || leg.buyAvg == null) continue;
-        const high = nextLongTrail(leg.buyAvg, leg.trailHigh, ltp);
+        const high = nextLongTrail(leg.buyAvg, leg.trailHigh, ltp, pct);
         const reversal = reversalTrigger(leg.buyAvg);
         if (high !== leg.trailHigh || reversal !== leg.reversal) {
           trailChanged = true;
@@ -1513,7 +1552,6 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
           openMtm += mark;
         }
       }
-      const bookedThis = realizedRef.current - cycleBaseRef.current;
       const bookKey = legsRef.current.map((leg) => `${leg.iid}:${leg.mode}:${leg.qty}`).join("|");
       if (bookKey !== openBookKeyRef.current) {
         openBookKeyRef.current = bookKey;
@@ -1521,28 +1559,21 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         if (floorRef.current !== 0 || peakRef.current != null) commitProfit(0, null);
       }
       const openStable = legsRef.current.length ? stableOpenMtm(bookKey, openMtm) : null;
-      const tradeMtm = openStable == null ? null : bookedThis + openStable;
-      const dayExit = dayHaltTick(legsRef.current.length ? tradeMtm : realizedRef.current);
-      if (dayExit) haltPendingRef.current = dayExit;
-      if (haltPendingRef.current) {
-        const why = haltPendingRef.current;
-        const label = why === "loss" ? "Daily loss" : "Daily target";
-        pushLog(`${label}${tradeMtm == null ? "" : ` ${fmtPnl(tradeMtm)}`}. Flattening.`, "info");
-        busyRef.current = true;
-        setBusy(true);
-        const closed = await flatten(label);
-        if (closed) {
-          haltPendingRef.current = null;
-          commitHalt(why);
-          startedRef.current = false;
-          setStarted(false);
-          pushLog(`${label} closed the card. START sends no new sell today.`, "info");
-        }
-        return;
-      }
+      const tradeMtm = openStable;
+      const pricesLive = quotesAreLive(legsRef.current.map((leg) => leg.iid));
 
-      if (legsRef.current.length && tradeMtm != null) {
+      if (legsRef.current.length && tradeMtm != null && pricesLive) {
         const bookLots = lotsRef.current;
+        let rawOpen: number | null = 0;
+        for (const leg of legsRef.current) {
+          const mark = rawLegMark(leg);
+          if (mark == null) {
+            rawOpen = null;
+            break;
+          }
+          rawOpen += mark;
+        }
+        const rawTrade = rawOpen;
         const step = profitLockTick({
           mtm: tradeMtm,
           lots: bookLots,
@@ -1550,20 +1581,23 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
           peak: peakRef.current,
           params: lockParamsRef.current,
         });
-        if (step.floor !== floorRef.current || step.peak !== peakRef.current) {
-          const raised = step.floor > floorRef.current;
+        const raiseOk = step.floor <= floorRef.current || (rawTrade != null && rawTrade >= step.floor);
+        const floorNow = raiseOk ? step.floor : floorRef.current;
+        const peakNow = raiseOk ? step.peak : peakRef.current;
+        if (raiseOk && (floorNow !== floorRef.current || peakNow !== peakRef.current)) {
+          const raised = floorNow > floorRef.current;
           if (raised) {
             floorUndoRef.current = {
               at: Date.now(),
-              high: tradeMtm,
+              high: rawTrade ?? tradeMtm,
               floor: floorRef.current,
               peak: peakRef.current,
             };
           }
-          commitProfit(step.floor, step.peak);
+          commitProfit(floorNow, peakNow);
           if (raised) {
             pushLog(
-              `Profit lock floor ${fmtPrice(step.floor)}${step.peak != null ? ` · peak ${fmtPrice(step.peak)}` : ""}.`,
+              `Profit lock floor ${fmtPrice(floorNow)}${peakNow != null ? ` · peak ${fmtPrice(peakNow)}` : ""}.`,
               "info",
             );
           }
@@ -1571,12 +1605,13 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         const undo = floorUndoRef.current;
         if (undo && Date.now() - undo.at >= 2_000) floorUndoRef.current = null;
         const fresh = floorUndoRef.current;
-        if (fresh && tradeMtm < fresh.high - MARK_TICK_RUPEES) {
+        const square = floorNow > 0 && tradeMtm <= floorNow && rawTrade != null && rawTrade <= floorNow;
+        if (fresh && (rawTrade ?? tradeMtm) < fresh.high - MARK_TICK_RUPEES) {
           floorUndoRef.current = null;
           commitProfit(fresh.floor, fresh.peak);
           pushLog("Profit lock put back. That mark did not hold.", "info");
-        } else if (step.square) {
-          pushLog(`Profit lock. Trade ${fmtPnl(tradeMtm)} at floor ${fmtPrice(step.floor)}. Flattening.`, "info");
+        } else if (square) {
+          pushLog(`Profit lock. Trade ${fmtPnl(rawTrade ?? tradeMtm)} at floor ${fmtPrice(floorNow)}. Flattening.`, "info");
           busyRef.current = true;
           setBusy(true);
           const closed = await flatten("Lock");
@@ -1590,8 +1625,21 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
       }
 
       const sl = slMtmRef.current;
-      if (legsRef.current.length && slMtmHit(tradeMtm, sl)) {
-        pushLog(`SL MTM. Trade ${fmtPnl(tradeMtm)} at loss ${fmtPrice(sl)}. Flattening.`, "info");
+      let rawOpenSl: number | null = legsRef.current.length ? 0 : null;
+      if (rawOpenSl != null) {
+        for (const leg of legsRef.current) {
+          const mark = rawLegMark(leg);
+          if (mark == null) {
+            rawOpenSl = null;
+            break;
+          }
+          rawOpenSl += mark;
+        }
+      }
+      const rawSl = rawOpenSl;
+      slStreakRef.current = nextStreak(slStreakRef.current, pricesLive && rawSl != null && slMtmHit(rawSl, sl));
+      if (legsRef.current.length && slStreakRef.current >= 5 && rawSl != null && slMtmHit(rawSl, sl)) {
+        pushLog(`SL MTM. Trade ${fmtPnl(rawSl)} at loss ${fmtPrice(sl)}. Flattening.`, "info");
         busyRef.current = true;
         setBusy(true);
         const closed = await flatten("SL");
@@ -1600,11 +1648,11 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
           startedRef.current = false;
           setStarted(false);
         } else exitLeftRef.current = "SL";
+        slStreakRef.current = 0;
         return;
       }
 
-      if (haltRef.current === "loss") commitHalt(null);
-      if (ordersOk && phase !== "shut") {
+      if (startedRef.current && ordersOk && phase !== "shut") {
         const rows = legsRef.current;
         const longs = rows.filter((row) => row.mode === "long" && row.buyAvg != null);
         const run = async (work: () => Promise<unknown>) => {
@@ -1618,6 +1666,10 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
           return;
         }
         const reversing = longs.find((leg) => {
+          if (leg.trailHigh != null) {
+            heldCross(`rev:${leg.iid}`, false);
+            return false;
+          }
           const hot = shouldReverse("long", livePrint(leg.iid), reversalTrigger(leg.buyAvg ?? 0));
           if (!hot) heldCross(`rev:${leg.iid}`, false);
           return heldCross(`rev:${leg.iid}`, hot);
@@ -1633,7 +1685,8 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         const booking = longs.find((leg) => {
           const ltp = livePrint(leg.iid);
           const stop = reversalTrigger(leg.buyAvg ?? 0);
-          const hot = ltp != null && ltp > stop && shouldBookLong(ltp, longExitPx(leg.trailHigh));
+          const crash = leg.trailHigh != null && shouldReverse("long", ltp, stop);
+          const hot = (ltp != null && ltp > stop && shouldBookLong(ltp, longExitPx(leg.trailHigh))) || crash;
           if (!hot) heldCross(`book:${leg.iid}`, false);
           return heldCross(`book:${leg.iid}`, hot);
         });
@@ -1667,28 +1720,54 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         }
         const hit = hotterFlip(rows.filter((row) => row.side !== flipHoldRef.current));
         if (hit && heldCross(`flip:${hit.iid}`, true)) {
+          const alreadyLong = legsRef.current.find((row) => row.side !== hit.side && row.mode === "long");
           await run(async () => {
+            if (alreadyLong) {
+              const closed = await closeLong(alreadyLong, "One long");
+              if (!closed) return;
+            }
             const otherShort = legsRef.current.find((row) => row.side !== hit.side && row.mode === "short");
             const otherLtp = otherShort ? livePrint(otherShort.iid) : null;
             const otherHot = !!otherShort && shouldFlip("short", otherLtp, otherShort.trigger);
-            const other = legsRef.current.find((row) => row.side !== hit.side && row.mode === "long");
-            if (other) {
-              const closed = await closeLong(other, "One long");
-              if (!closed) return;
-            }
             const still = legsRef.current.find((row) => row.iid === hit.iid && row.mode === "short");
-            if (!still) return;
+            if (!still) {
+              if (alreadyLong) commitRebalance(restoreJob(alreadyLong, alreadyLong.qty));
+              return;
+            }
             await flipShort(still);
-            if (otherHot) {
-              flipHoldRef.current = otherShort!.side;
+            const flipped = legsRef.current.some((row) => row.side === still.side && row.mode === "long");
+            if (!flipped && alreadyLong && !legsRef.current.some((row) => row.side === alreadyLong.side)) {
+              commitRebalance(restoreJob(alreadyLong, alreadyLong.qty));
+              return;
+            }
+            if (otherHot && otherShort) {
+              flipHoldRef.current = otherShort.side;
               note(
                 "hold",
-                `${otherShort!.side} also crossed. It stays short until it trades back under its trigger. Only one leg is long.`,
+                `${otherShort.side} also crossed. It stays short until it trades back under its trigger. Only one leg is long.`,
                 "info",
               );
             }
           });
           return;
+        }
+        if (rows.length === 1 && !rebalanceRef.current && !lockRef.current) {
+          const have = rows[0];
+          const book = loadedRef.current;
+          const same = book && have ? rowAt(book.chain, have.strike) : null;
+          if (have && book && book.index === have.index && same) {
+            commitLock({
+              index: have.index,
+              strike: have.strike,
+              segment: have.segment,
+              ceIid: same.ce,
+              peIid: same.pe,
+              expiry: have.expiry,
+              lots: lotsRef.current,
+            });
+            await run(() => sellLocked(false));
+            return;
+          }
         }
       }
 
@@ -1707,9 +1786,6 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
       const waitMs = opening ? msUntilEntry(new Date(), entryClockRef.current) : null;
       const arming = opening && waitMs != null && waitMs > 0 && waitMs <= 20_000;
       if (lockRef.current && ordersOk && due) {
-        const locked = lockRef.current;
-        if (opening && venueRef.current === "demo") await pullOpeningQuotes([locked.ceIid, locked.peIid], true);
-        else if (opening) void pullOpeningQuotes([locked.ceIid, locked.peIid], true);
         busyRef.current = true;
         setBusy(true);
         await sellLocked(opening);
@@ -1756,36 +1832,75 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         if (due) note("spot", "No live spot. Sell waits.", "info");
         return;
       }
-      const strike = entryStrike(staged, spot);
+      const stagedRow = rowAt(book.chain, staged);
+      const stagedCe = stagedRow ? rawQuote(stagedRow.ce) : null;
+      const stagedPe = stagedRow ? rawQuote(stagedRow.pe) : null;
+      const strike = cycleStrike(staged, spot, stagedCe, stagedPe);
       const row = rowAt(book.chain, strike);
       if (!row) {
         if (due) note("strike", `${fmtStrike(strike)} is not on the ${book.expiry.label} chain.`, "info");
         return;
       }
       if (opening) {
+        if (!strikeFreezeRef.current && waitMs != null && waitMs <= 5_000) {
+          const quoteRow = stagedRow ?? row;
+          if (!due) {
+            await Promise.race([
+              pullOpeningQuotes([quoteRow.ce, quoteRow.pe, book.chain.spotToken], true),
+              new Promise((resolve) => window.setTimeout(resolve, 1200)),
+            ]);
+          }
+          const cePx = rawQuote(quoteRow.ce);
+          const pePx = rawQuote(quoteRow.pe);
+          const frozenSpot = spotNow(book.chain) ?? shownSpot(book.chain) ?? spot;
+          if (!due && !(cePx != null && cePx > 0) && !(pePx != null && pePx > 0)) return;
+          const frozenStrike = cycleStrike(staged, frozenSpot, cePx, pePx);
+          const frozenRow = rowAt(book.chain, frozenStrike) ?? row;
+          const lock: PairLock = {
+            index: name,
+            strike: frozenStrike,
+            segment: book.chain.optionSegment,
+            ceIid: frozenRow.ce,
+            peIid: frozenRow.pe,
+            expiry: book.chain.expiryUi || book.expiry.label,
+            lots: lotsRef.current,
+          };
+          commitLock(lock);
+          strikeFreezeRef.current = true;
+          pushLog(
+            `Strike ${fmtStrike(frozenStrike)} locked. CE ${cePx == null ? "—" : fmtPrice(cePx)} PE ${pePx == null ? "—" : fmtPrice(pePx)}. Sell at ${entryClockRef.current}:00 market.`,
+            "info",
+          );
+          if (!due) return;
+        }
+        if (strikeFreezeRef.current && lockRef.current && !due) return;
+        const lockedNow = lockRef.current;
+        const useStrike = lockedNow?.strike ?? strike;
+        const useRow = rowAt(book.chain, useStrike) ?? row;
         const prev = lockRef.current;
-        const changed = !prev || prev.strike !== strike || prev.ceIid !== row.ce || prev.peIid !== row.pe || prev.lots !== lotsRef.current;
+        const changed = !prev || prev.strike !== useStrike || prev.ceIid !== useRow.ce || prev.peIid !== useRow.pe || prev.lots !== lotsRef.current;
         const lock: PairLock = {
           index: name,
-          strike,
+          strike: useStrike,
           segment: book.chain.optionSegment,
-          ceIid: row.ce,
-          peIid: row.pe,
+          ceIid: useRow.ce,
+          peIid: useRow.pe,
           expiry: book.chain.expiryUi || book.expiry.label,
           lots: lotsRef.current,
         };
         if (changed) commitLock(lock);
-        if (waitMs != null && waitMs <= 5_000) void pullOpeningQuotes([row.ce, row.pe, book.chain.spotToken]);
         if (!due) {
-          if (changed) pushLog(`Armed ${fmtStrike(strike)} from spot ${fmtPrice(spot)}. Sell at ${entryClockRef.current}.`, "info");
+          if (waitMs != null && waitMs <= 5_000) void pullOpeningQuotes([useRow.ce, useRow.pe, book.chain.spotToken]);
+          if (changed && !strikeFreezeRef.current) {
+            pushLog(`Armed ${fmtStrike(useStrike)} from spot ${fmtPrice(spot)}. Sell at ${entryClockRef.current}.`, "info");
+          }
           return;
         }
         if (!ordersOk) return;
-        if (venueRef.current === "demo") await pullOpeningQuotes([row.ce, row.pe], true);
         notedRef.current.delete("quote");
         notedRef.current.delete("strike");
         pushLog(
-          `Entry ${fmtStrike(strike)}. Spot ${fmtPrice(spot)}. Staged ATM ${fmtStrike(staged)}. Strike stays for this sell. ${lotsRef.current} lots.`,
+          `Entry ${fmtStrike(useStrike)}. Spot ${fmtPrice(spot)}. Staged ATM ${fmtStrike(staged)}. Market sell. ${lotsRef.current} lots.`,
           "info",
         );
         busyRef.current = true;
@@ -1886,22 +2001,38 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
       toast({ title: "Flip settings", description: locked.error, variant: "destructive" });
       return;
     }
+    const slPer = parseSlMtm(draftSl);
+    if (slPer == null) {
+      toast({ title: "Flip settings", description: "SL MTM must be rupees per lot.", variant: "destructive" });
+      return;
+    }
+    const slTotal = Number(totalBox(slPer, parsedLots.lots));
     triggerRef.current = parsed.trigger;
     lotsRef.current = parsedLots.lots;
     lockParamsRef.current = locked.params;
+    slPerLotRef.current = slPer;
+    slMtmRef.current = slTotal;
     setTriggerPct(parsed.trigger);
     setLots(parsedLots.lots);
     setLockParams(locked.params);
+    setSlPerLot(slPer);
+    setSlMtm(slTotal);
+    setDraftSl(String(slPer));
+    setMoneyBoxes({
+      step1PerLot: String(locked.params.step1PerLot),
+      lockPerLot: String(locked.params.lockPerLot),
+      trailPerLot: String(locked.params.trailPerLot),
+    });
     const next = legsRef.current.map((leg) =>
       leg.mode === "short" ? { ...leg, trigger: triggerPx(leg.trailLow, parsed.trigger) } : leg,
     );
     commitLegs(next);
     const levels = liveLockLevels(locked.params, parsedLots.lots);
     pushLog(
-      `Settings saved. ${parsedLots.lots} lots. Flip ${parsed.trigger}%. Step ${fmtPrice(levels.step1)}, lock ${fmtPrice(levels.lock)}, trail ${fmtPrice(levels.trail)} at ${locked.params.trailPercent}%. SL ${fmtPrice(slMtmRef.current)}.`,
+      `Settings saved. ${parsedLots.lots} lots. Flip ${parsed.trigger}%. Step ${fmtPrice(levels.step1)}, lock ${fmtPrice(levels.lock)}, trail ${fmtPrice(levels.trail)} at ${locked.params.trailPercent}%. SL ${fmtPrice(slTotal)} for both legs.`,
       "info",
     );
-    toast({ title: "Flip settings", description: "Saved. Step, lock, and trail are those amounts times the lots box." });
+    toast({ title: "Flip settings", description: "Saved. The book now uses these amounts times the lots." });
   };
 
   const chooseEntry = (next: FlipEntryMode) => {
@@ -1941,15 +2072,6 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
       pushLog("After 15:15. START sends no new sell.", "info");
       return;
     }
-    if (haltRef.current === "loss") commitHalt(null);
-    const dayBlock = haltRef.current === "target" ? "target" : null;
-    if (dayBlock === "target") {
-      if (!haltRef.current) commitHalt("target");
-      const text = "Daily target ₹15,000. START sends no new sell.";
-      pushLog(text, "info");
-      toast({ title: "Flip", description: text, variant: "destructive" });
-      return;
-    }
     if (legsRef.current.length || lockRef.current || rebalanceRef.current) {
       pushLog("An open short or an open long blocks the next sell.", "info");
       return;
@@ -1957,6 +2079,11 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
     if (startedRef.current) return;
     notedRef.current.clear();
     flipHoldRef.current = null;
+    strikeFreezeRef.current = false;
+    dayStreakRef.current = 0;
+    slStreakRef.current = 0;
+    haltPendingRef.current = null;
+    commitHalt(null);
     cycleBaseRef.current = realizedRef.current;
     setCycleBase(realizedRef.current);
     commitProfit(0, null);
@@ -1974,12 +2101,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const writeMoneyBox = (field: "step1PerLot" | "lockPerLot" | "trailPerLot", raw: string) => {
     const shown = moneyDraft(raw);
     setMoneyBoxes((row) => ({ ...row, [field]: shown }));
-    const per = perLotFromTotal(shown, lotsRef.current);
-    if (per == null) return;
-    const next = { ...lockParamsRef.current, [field]: per };
-    lockParamsRef.current = next;
-    setLockParams(next);
-    setLockDraft(draftFromLock(next));
+    setLockDraft((row) => ({ ...row, [field]: shown }));
   };
 
   const stop = () => {
@@ -2017,7 +2139,16 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const spotShown = chainNow ? shownSpot(chainNow) : null;
   const liveSpot = chainNow ? spotNow(chainNow) : null;
   const roundedAtm = spotShown != null ? stageAtm(spotShown) : null;
-  const entryPreview = stagedAtm != null && liveSpot != null ? entryStrike(stagedAtm, liveSpot) : stagedAtm;
+  const stagedPreview = chainNow && stagedAtm != null ? rowAt(chainNow, stagedAtm) : null;
+  const entryPreview =
+    stagedAtm != null
+      ? cycleStrike(
+          stagedAtm,
+          liveSpot,
+          stagedPreview ? displayPx(stagedPreview.ce) : null,
+          stagedPreview ? displayPx(stagedPreview.pe) : null,
+        )
+      : stagedAtm;
   const legsDiffer = ceLeg != null && peLeg != null && ceLeg.strike !== peLeg.strike;
   const previewStrike = legsDiffer
     ? (entryPreview ?? pairLock?.strike ?? roundedAtm ?? (chainNow && chainNow.atmStrike > 0 ? chainNow.atmStrike : null))
@@ -2040,10 +2171,10 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const marks = legs.map((leg) => screenMark(leg));
   const markReady = marks.every((n) => n != null);
   const rawLive = markReady ? marks.reduce<number>((sum, n) => sum + (n ?? 0), 0) : null;
-  const bookKey = legs.map((leg) => `${leg.iid}:${leg.mode}:${leg.qty}`).join("|");
-  const live = legs.length ? stableOpenMtm(bookKey, rawLive) : null;
+  const live = rawLive;
   const bookedThis = realized - cycleBase;
-  const gross = legs.length && live == null ? null : bookedThis + (live ?? 0);
+  const gross = legs.length ? live : null;
+  const priceStuck = legs.length > 0 && !quotesAreLive(legs.map((leg) => leg.iid));
   const stateName = flipStateName(ceLeg?.mode ?? null, peLeg?.mode ?? null);
   const bothShort = stateName === "STATE_A_SIDEWAYS";
   const deskWord = halt === "loss"
@@ -2088,7 +2219,8 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
     lockDraft.step1PerLot !== savedLock.step1PerLot ||
     lockDraft.lockPerLot !== savedLock.lockPerLot ||
     lockDraft.trailPerLot !== savedLock.trailPerLot ||
-    lockDraft.trailPercent !== savedLock.trailPercent;
+    lockDraft.trailPercent !== savedLock.trailPercent ||
+    draftSl !== String(slPerLot);
   const levelLots = lots;
   const levels = liveLockLevels(lockParams, levelLots);
   const status = !name
@@ -2168,7 +2300,9 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
             <div className="n930-meta">
               {legs.length && live == null
                 ? "mark incomplete"
-                : `booked ${fmtPnl(bookedThis)} · open ${fmtPnl(live ?? 0)}`}
+                : priceStuck
+                  ? `open ${fmtPnl(live ?? 0)} · price stuck · booked ${fmtPnl(bookedThis)}`
+                  : `open ${fmtPnl(live ?? 0)} · booked ${fmtPnl(bookedThis)}`}
               {lockFloor > 0 ? ` · floor ${fmtPrice(lockFloor)}` : ""}
             </div>
           </div>
@@ -2264,22 +2398,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
                 inputMode="numeric"
                 value={draftLots}
                 onChange={(e) => {
-                  const next = e.target.value.replace(/[^\d]/g, "").slice(0, 2);
-                  setDraftLots(next);
-                  const parsed = parseFlipLots(next);
-                  if (!parsed.ok) return;
-                  lotsRef.current = parsed.lots;
-                  setLots(parsed.lots);
-                  const base = lockParamsRef.current;
-                  setMoneyBoxes({
-                    step1PerLot: totalBox(base.step1PerLot, parsed.lots),
-                    lockPerLot: totalBox(base.lockPerLot, parsed.lots),
-                    trailPerLot: totalBox(base.trailPerLot, parsed.lots),
-                  });
-                  const sl = defaultSlMtm(parsed.lots);
-                  slMtmRef.current = sl;
-                  setSlMtm(sl);
-                  setDraftSl(String(sl));
+                  setDraftLots(e.target.value.replace(/[^\d]/g, "").slice(0, 2));
                 }}
                 className="ramsetu-glass-select cd-field__control"
               />
@@ -2345,14 +2464,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
                 aria-label="SL MTM"
                 inputMode="decimal"
                 value={draftSl}
-                onChange={(e) => {
-                  const next = moneyDraft(e.target.value);
-                  setDraftSl(next);
-                  const parsed = parseSlMtm(next);
-                  if (parsed == null) return;
-                  slMtmRef.current = parsed;
-                  setSlMtm(parsed);
-                }}
+                onChange={(e) => setDraftSl(moneyDraft(e.target.value))}
                 className="ramsetu-glass-select cd-field__control"
               />
             </Field>
@@ -2363,8 +2475,8 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
             </span>
             <span className="cd-params__note">
               {draftDirty
-                ? "Not saved. The live card still uses the last save."
-                : "Step, lock, and trail are the total for the lots box. Trail % is not multiplied."}
+                ? "Not saved. The open trade still uses the last Save."
+                : "Per lot. Save applies that amount times the lots. SL closes when both legs together reach that loss."}
             </span>
             <button type="button" onClick={saveParameters} className="ramsetu-glass-exec">
               Save
@@ -2392,7 +2504,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
                     LTP {leg ? <FlipPx iid={leg.iid} /> : watch != null ? fmtPrice(watch) : "—"}
                     {leg?.mode === "short" ? ` · sold ${fmtPrice(leg.sellFill)} · low ${fmtPrice(leg.trailLow)} · trigger ${fmtPrice(leg.trigger)} · qty ${fmtQty(leg.qty)}` : ""}
                     {leg?.mode === "long" && leg.buyAvg != null
-                      ? ` · avg ${fmtPrice(leg.buyAvg)} · stop ${fmtPrice(reversalTrigger(leg.buyAvg))} · ${leg.trailHigh != null && longExitPx(leg.trailHigh) != null ? `high ${fmtPrice(leg.trailHigh)} · exit ${fmtPrice(longExitPx(leg.trailHigh) ?? 0)}` : "trail arms +15%"} · qty ${fmtQty(leg.qty)}`
+                      ? ` · avg ${fmtPrice(leg.buyAvg)} · stop ${fmtPrice(reversalTrigger(leg.buyAvg))} · ${leg.trailHigh != null && longExitPx(leg.trailHigh) != null ? `high ${fmtPrice(leg.trailHigh)} · exit ${fmtPrice(longExitPx(leg.trailHigh) ?? 0)}` : `trail arms +${triggerPct}%`} · qty ${fmtQty(leg.qty)}`
                       : ""}
                     {mark != null ? ` · mark ${fmtPnl(mark)}` : ""}
                   </div>
@@ -2404,7 +2516,11 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
             Slippage model {fmtPrice(FLIP.slipLow)} to {fmtPrice(FLIP.slipHigh)} points per leg. The price on this card is the broker fill.
             {lockFloor > 0 ? ` Profit floor ${fmtPrice(lockFloor)}.` : " Profit floor is not set."}
             {lockPeak != null ? ` Peak ${fmtPrice(lockPeak)}.` : ""}
-            {gross == null ? " Trade MTM waits for a live price." : ` Trade MTM ${fmtPnl(gross)}.`}
+            {priceStuck
+              ? " Price stuck. Open MTM is not booking."
+              : gross == null
+                ? " Trade MTM waits for a live price."
+                : ` Open trade MTM ${fmtPnl(gross)}.`}
           </p>
         </div>
 

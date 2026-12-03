@@ -533,8 +533,8 @@ export function LiveLtpProvider({ children }: { children: ReactNode }) {
           if (!Number.isFinite(id) || id <= 0) continue;
           if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) continue;
           if (fromFyers) fyersOwnedIds.add(id);
-          // Fyers owns LIVE for this token. An XTS quote seed must not replace it.
-          if (!fromFyers && (fyersPrintFresh(id) || socketBeatsRest(id))) continue;
+          // A Fyers token stays on Fyers. An XTS seed must not replace it.
+          if (!fromFyers && fyersOwnsLtp(id)) continue;
           rememberLiveTick(id, v, null, null, true);
           if (next[id] !== v) {
             next[id] = v;
@@ -722,13 +722,14 @@ export function LiveLtpProvider({ children }: { children: ReactNode }) {
         const gapFill = t._gapFill === true || t._fromRestQuote === true || t._hotLtp === true;
         const fyersLtp = t._fyersLtp === true;
         const fyersRest = t._fyersRest === true;
-        const xtsLtpBlocked = !fyersLtp && fyersPrintFresh(id);
-        // Fyers socket LTP paints first. A REST snapshot must not rewind that print,
-        // and it must not lock XTS out — that lock was the sahi/galat/sahi flicker.
+        const xtsLtpBlocked = !fyersLtp && fyersOwnsLtp(id);
+        // Fyers socket LTP paints first. A Fyers quote may move a price the socket has stopped changing.
+        // XTS never paints a token Fyers owns.
         if (fyersLtp && ltpFastRaw != null) {
           if (fyersRest) {
-            const age = socketPrintAgeMs(id);
-            if (age != null && age < SOCKET_LTP_BEATS_REST_MS) return;
+            const tick = peekLiveTick(id);
+            const priceAge = tick && tick.ltpAt > 0 ? performance.now() - tick.ltpAt : Number.POSITIVE_INFINITY;
+            if (priceAge < SOCKET_LTP_BEATS_REST_MS) return;
           }
           const fyersTs =
             typeof t.exchange_ts === "number" && t.exchange_ts > 1e9
@@ -987,12 +988,6 @@ export function LiveLtpProvider({ children }: { children: ReactNode }) {
       es.onopen = () => {
         backoffMs = 500;
         mdStreamLive = true;
-        // A dead tape must not keep blocking XTS. Fyers takes the token back on its next print.
-        const last = lastStreamLtpAtRef.current;
-        if (last && Date.now() - last > FYERS_OWNS_MS) {
-          fyersOwnedIds.clear();
-          fyersPrintAt.clear();
-        }
       };
 
       es.onmessage = (ev) => {
