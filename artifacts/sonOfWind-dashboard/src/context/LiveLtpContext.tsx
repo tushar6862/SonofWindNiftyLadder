@@ -125,6 +125,12 @@ export function peekFyersWsLtp(id: number): number | null {
   return px != null && px > 0 ? px : null;
 }
 
+/** A REST quote can paint a token the socket has not printed yet. A fresh socket print is left alone. */
+export function seedRestLtp(id: number, ltp: number): void {
+  if (!Number.isFinite(id) || id <= 0 || !(ltp > 0)) return;
+  rememberLiveTick(id, ltp, null, null, true);
+}
+
 /** Fires on every last-trade print — paint DOM without waiting for React. */
 export function subscribeLiveLtp(id: number, onLtp: (ltp: number) => void): () => void {
   if (!Number.isFinite(id) || id <= 0) return () => {};

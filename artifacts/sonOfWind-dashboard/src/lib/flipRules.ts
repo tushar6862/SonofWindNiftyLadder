@@ -163,10 +163,20 @@ export function bothQuoted(ce: number | null | undefined, pe: number | null | un
 
 export type QuoteHold = { px: number; pending: number | null; pendingAt: number };
 
+/** One tick may not move an open leg by more than this many rupees. A +2000 print has to hold. */
+export const MARK_TICK_RUPEES = 1200;
+
+/** Point cap for a leg. 1 Nifty lot (65) is about 18 points, so ₹767 passes and ₹2000 waits. */
+export function markJumpPoints(qty: number, rupees = MARK_TICK_RUPEES): number {
+  if (!(qty > 0) || !Number.isFinite(qty)) return Number.POSITIVE_INFINITY;
+  return rupees / qty;
+}
+
 /**
  * A single print far from the last good price is not the mark and does not move the trail.
  * The same price again, after confirmMs, is a real move.
  * 320 to 281.5 is the +2500 spike on 1 Nifty lot. It stays 320 until that print holds.
+ * maxPoints catches a jump that is still under jumpPct but is thousands of rupees on the qty.
  */
 export function confirmQuote(
   held: QuoteHold | null,
@@ -174,11 +184,14 @@ export function confirmQuote(
   now: number,
   jumpPct = 10,
   confirmMs = 400,
+  maxPoints = Number.POSITIVE_INFINITY,
 ): { held: QuoteHold | null; px: number | null } {
   if (next == null || !(next > 0) || !Number.isFinite(next)) return { held, px: null };
   if (!held || !(held.px > 0)) return { held: { px: next, pending: null, pendingAt: 0 }, px: next };
   const jump = Math.abs(next - held.px) / held.px;
-  if (jump <= jumpPct / 100 + 1e-9) return { held: { px: next, pending: null, pendingAt: 0 }, px: next };
+  const points = Math.abs(next - held.px);
+  const far = jump > jumpPct / 100 + 1e-9 || points > maxPoints + 1e-9;
+  if (!far) return { held: { px: next, pending: null, pendingAt: 0 }, px: next };
   const pending = held.pending;
   const same =
     pending != null && pending > 0 && Math.abs(next - pending) / pending <= 0.02;
@@ -186,6 +199,31 @@ export function confirmQuote(
   return {
     held: { px: held.px, pending: next, pendingAt: same ? held.pendingAt : now },
     px: held.px,
+  };
+}
+
+export type MtmHold = { mtm: number; pending: number | null; pendingAt: number };
+
+/**
+ * Combined open mark. A one-tick jump bigger than `jump` rupees is not the mark and
+ * cannot raise the profit floor until the same mark has held for confirmMs.
+ */
+export function confirmMtm(
+  held: MtmHold | null,
+  next: number | null,
+  now: number,
+  jump = MARK_TICK_RUPEES,
+  confirmMs = 1000,
+): { held: MtmHold | null; mtm: number | null } {
+  if (next == null || !Number.isFinite(next)) return { held, mtm: null };
+  if (!held || !Number.isFinite(held.mtm)) return { held: { mtm: next, pending: null, pendingAt: 0 }, mtm: next };
+  if (Math.abs(next - held.mtm) <= jump + 1e-9) return { held: { mtm: next, pending: null, pendingAt: 0 }, mtm: next };
+  const pending = held.pending;
+  const same = pending != null && Number.isFinite(pending) && Math.abs(next - pending) <= Math.max(50, jump * 0.15);
+  if (same && now - held.pendingAt >= confirmMs) return { held: { mtm: next, pending: null, pendingAt: 0 }, mtm: next };
+  return {
+    held: { mtm: held.mtm, pending: next, pendingAt: same ? held.pendingAt : now },
+    mtm: held.mtm,
   };
 }
 
@@ -613,6 +651,25 @@ export function assertFlipRules(): void {
   if (real.px !== 281.5) throw new Error("a spike that holds is then the mark");
   const cameBack = confirmQuote(spike.held, 310, 1_100);
   if (cameBack.px !== 310) throw new Error("the real price is used and the spike is not");
+  const rupeeCap = markJumpPoints(65);
+  const rupeeFit = confirmQuote(first.held, 308.2, 200, 10, 1000, rupeeCap);
+  if (rupeeFit.px !== 308.2) throw new Error("767 on 1 lot is inside the rupee budget");
+  const rupeeTwoK = confirmQuote(first.held, 289, 200, 10, 1000, rupeeCap);
+  if (rupeeTwoK.px !== 320 || rupeeTwoK.held?.pending !== 289) throw new Error("a 2000 rupee tick does not become the mark");
+  const rupeeWait = confirmQuote(rupeeTwoK.held, 289, 700, 10, 1000, rupeeCap);
+  if (rupeeWait.px !== 320) throw new Error("the 2000 tick must hold");
+  const rupeeKept = confirmQuote(rupeeTwoK.held, 289, 1_200, 10, 1000, rupeeCap);
+  if (rupeeKept.px !== 289) throw new Error("a 2000 move that holds is then the mark");
+  const mtmFit = confirmMtm(null, 767, 0);
+  if (mtmFit.mtm !== 767) throw new Error("first mark is used");
+  const mtmTwoK = confirmMtm(mtmFit.held, 2767, 100);
+  if (mtmTwoK.mtm !== 767) throw new Error("a 2000 mark jump is not the mark");
+  const mtmWait = confirmMtm(mtmTwoK.held, 2767, 600);
+  if (mtmWait.mtm !== 767) throw new Error("the mark jump must hold a second");
+  const mtmKept = confirmMtm(mtmTwoK.held, 2767, 1_100);
+  if (mtmKept.mtm !== 2767) throw new Error("a mark jump that holds is then used");
+  const mtmBack = confirmMtm(mtmTwoK.held, 800, 200);
+  if (mtmBack.mtm !== 800) throw new Error("a normal mark replaces the ignored jump");
   const saveOk = parseFlipTrigger("7");
   const saveHi = parseFlipTrigger("15");
   if (!saveOk.ok || saveOk.trigger !== 7 || !saveHi.ok || saveHi.trigger !== 15) throw new Error("save 7 to 15");
