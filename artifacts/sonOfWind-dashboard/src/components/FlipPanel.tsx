@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { ChainResolved, ChainResolveResponse } from "@/types/market";
-import { fyersPrintAgeMs, peekFyersWsLtp, peekLiveLtp, peekLiveTick, seedRestLtp, socketPrintAgeMs, subscribeLiveLtp } from "@/context/LiveLtpContext";
+import { fyersOwnsLtp, fyersPrintAgeMs, peekFyersWsLtp, peekLiveLtp, peekLiveTick, seedRestLtp, socketPrintAgeMs, subscribeLiveLtp } from "@/context/LiveLtpContext";
 import { setHotFocus } from "@/lib/hotFocus";
 import { fmtPnl, fmtPrice, fmtQty } from "@/lib/formatNumber";
 import { apiFetch } from "@/lib/backend";
@@ -226,7 +226,7 @@ function hotterFlip(legs: readonly OpenLeg[]): OpenLeg | null {
   let over = 0;
   for (const leg of legs) {
     if (leg.mode !== "short" || !(leg.trigger > 0)) continue;
-    const ltp = livePrint(leg.iid);
+    const ltp = decisionPx(leg.iid);
     if (!shouldFlip("short", ltp, leg.trigger) || ltp == null) continue;
     const ratio = ltp / leg.trigger;
     if (!best || ratio > over) {
@@ -283,7 +283,7 @@ function quoteAgeMs(iid: number): number | null {
   return Math.min(...ages);
 }
 
-/** A price that has not printed for 3 seconds is stuck. It cannot set a target or book the trade. */
+/** A price that has not printed for 3 seconds is stuck. It cannot flip, set a target, or book the trade. */
 function quotesAreLive(ids: number[]): boolean {
   return ids.every((id) => {
     const age = quoteAgeMs(id);
@@ -291,18 +291,22 @@ function quotesAreLive(ids: number[]): boolean {
   });
 }
 
+function decisionPx(iid: number): number | null {
+  const age = quoteAgeMs(iid);
+  if (age != null && age > 3_000) return null;
+  return livePrint(iid);
+}
+
 function rawQuote(iid: number): number | null {
   if (!(iid > 0)) return null;
-  const tick = peekLiveTick(iid);
-  const priceAge = tick && tick.ltpAt > 0 ? performance.now() - tick.ltpAt : Number.POSITIVE_INFINITY;
-  if (priceAge <= 2_000) {
-    const ws = peekFyersWsLtp(iid);
-    if (ws != null && ws > 0) {
-      const px = tradableQuote(ws, true);
-      if (px != null) return px;
-    }
+  const live = peekLiveLtp(iid);
+  if (fyersOwnsLtp(iid)) return tradableQuote(live, true);
+  const ws = peekFyersWsLtp(iid);
+  if (ws != null && ws > 0) {
+    const px = tradableQuote(ws, true);
+    if (px != null) return px;
   }
-  return tradableQuote(peekLiveLtp(iid), true);
+  return tradableQuote(live, true);
 }
 
 function livePrint(iid: number): number | null {
@@ -684,7 +688,6 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const dayStreakRef = useRef(0);
   const slStreakRef = useRef(0);
   const peakRef = useRef(lockPeak);
-  const openBookKeyRef = useRef("");
   const cycleBaseRef = useRef(cycleBase);
   const legsRef = useRef(legs);
   const lockRef = useRef(pairLock);
@@ -1424,6 +1427,34 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
     logState();
   }, [commitLegs, commitRebalance, logState, note, pushLog, sendOrder]);
 
+  async function refreshQuietLegs(): Promise<void> {
+    const ids = legsRef.current
+      .map((leg) => leg.iid)
+      .filter((id) => {
+        if (!(id > 0)) return false;
+        const age = quoteAgeMs(id);
+        return age == null || age >= 2_000;
+      });
+    const need = [...new Set(ids)];
+    if (!need.length) return;
+    const now = Date.now();
+    if (now - quotePullAt < 2_000) return;
+    quotePullAt = now;
+    try {
+      const res = (await apiFetch("/api/fyers/quotes", {
+        method: "POST",
+        body: JSON.stringify({ instrumentIds: need }),
+      })) as { ltpMap?: Record<string, number> };
+      const map = res?.ltpMap ?? {};
+      for (const id of need) {
+        const px = Number(map[String(id)]);
+        if (px > 0) seedRestLtp(id, px);
+      }
+    } catch {
+      /* a quiet Fyers quote keeps the last print, and a stuck print does not book */
+    }
+  }
+
   async function pullOpeningQuotes(ids: number[], force = false): Promise<void> {
     const need = [...new Set(ids.filter((id) => id > 0 && rawQuote(id) == null))];
     if (!need.length) return;
@@ -1519,10 +1550,11 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         return;
       }
       const pct = triggerRef.current;
+      if (legsRef.current.length) void refreshQuietLegs();
       let trailed = legsRef.current.slice();
       let trailChanged = false;
       for (const leg of trailed) {
-        const ltp = livePrint(leg.iid) ?? 0;
+        const ltp = decisionPx(leg.iid) ?? 0;
         if (leg.mode === "short") {
           const moved = nextTrail(leg.trailLow, ltp, pct);
           if (moved.trailLow !== leg.trailLow || moved.trigger !== leg.trigger) {
@@ -1553,13 +1585,10 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         }
       }
       const bookKey = legsRef.current.map((leg) => `${leg.iid}:${leg.mode}:${leg.qty}`).join("|");
-      if (bookKey !== openBookKeyRef.current) {
-        openBookKeyRef.current = bookKey;
-        floorUndoRef.current = null;
-        if (floorRef.current !== 0 || peakRef.current != null) commitProfit(0, null);
-      }
-      const openStable = legsRef.current.length ? stableOpenMtm(bookKey, openMtm) : null;
-      const tradeMtm = openStable;
+      if (!legsRef.current.length && (floorRef.current !== 0 || peakRef.current != null)) commitProfit(0, null);
+      const bookedNow = realizedRef.current - cycleBaseRef.current;
+      const combined = openMtm == null ? null : openMtm + bookedNow;
+      const tradeMtm = legsRef.current.length ? stableOpenMtm(bookKey, combined) : null;
       const pricesLive = quotesAreLive(legsRef.current.map((leg) => leg.iid));
 
       if (legsRef.current.length && tradeMtm != null && pricesLive) {
@@ -1573,7 +1602,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
           }
           rawOpen += mark;
         }
-        const rawTrade = rawOpen;
+        const rawTrade = rawOpen == null ? null : rawOpen + bookedNow;
         const step = profitLockTick({
           mtm: tradeMtm,
           lots: bookLots,
@@ -1636,7 +1665,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
           rawOpenSl += mark;
         }
       }
-      const rawSl = rawOpenSl;
+      const rawSl = rawOpenSl == null ? null : rawOpenSl + (realizedRef.current - cycleBaseRef.current);
       slStreakRef.current = nextStreak(slStreakRef.current, pricesLive && rawSl != null && slMtmHit(rawSl, sl));
       if (legsRef.current.length && slStreakRef.current >= 5 && rawSl != null && slMtmHit(rawSl, sl)) {
         pushLog(`SL MTM. Trade ${fmtPnl(rawSl)} at loss ${fmtPrice(sl)}. Flattening.`, "info");
@@ -1670,7 +1699,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
             heldCross(`rev:${leg.iid}`, false);
             return false;
           }
-          const hot = shouldReverse("long", livePrint(leg.iid), reversalTrigger(leg.buyAvg ?? 0));
+          const hot = shouldReverse("long", decisionPx(leg.iid), reversalTrigger(leg.buyAvg ?? 0));
           if (!hot) heldCross(`rev:${leg.iid}`, false);
           return heldCross(`rev:${leg.iid}`, hot);
         });
@@ -1683,7 +1712,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
           return;
         }
         const booking = longs.find((leg) => {
-          const ltp = livePrint(leg.iid);
+          const ltp = decisionPx(leg.iid);
           const stop = reversalTrigger(leg.buyAvg ?? 0);
           const crash = leg.trailHigh != null && shouldReverse("long", ltp, stop);
           const hot = (ltp != null && ltp > stop && shouldBookLong(ltp, longExitPx(leg.trailHigh))) || crash;
@@ -1709,12 +1738,12 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         }
         if (flipHoldRef.current) {
           const held = rows.find((row) => row.side === flipHoldRef.current);
-          const heldLtp = held ? livePrint(held.iid) : null;
+          const heldLtp = held ? decisionPx(held.iid) : null;
           if (!held || held.mode !== "short" || !shouldFlip("short", heldLtp, held.trigger)) flipHoldRef.current = null;
         }
         for (const leg of rows) {
           if (leg.mode !== "short") continue;
-          const ltp = livePrint(leg.iid);
+          const ltp = decisionPx(leg.iid);
           const hot = leg.side !== flipHoldRef.current && shouldFlip("short", ltp, leg.trigger);
           if (!hot) heldCross(`flip:${leg.iid}`, false);
         }
@@ -1727,7 +1756,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
               if (!closed) return;
             }
             const otherShort = legsRef.current.find((row) => row.side !== hit.side && row.mode === "short");
-            const otherLtp = otherShort ? livePrint(otherShort.iid) : null;
+            const otherLtp = otherShort ? decisionPx(otherShort.iid) : null;
             const otherHot = !!otherShort && shouldFlip("short", otherLtp, otherShort.trigger);
             const still = legsRef.current.find((row) => row.iid === hit.iid && row.mode === "short");
             if (!still) {
@@ -2173,7 +2202,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const rawLive = markReady ? marks.reduce<number>((sum, n) => sum + (n ?? 0), 0) : null;
   const live = rawLive;
   const bookedThis = realized - cycleBase;
-  const gross = legs.length ? live : null;
+  const gross = legs.length && live != null ? live + bookedThis : null;
   const priceStuck = legs.length > 0 && !quotesAreLive(legs.map((leg) => leg.iid));
   const stateName = flipStateName(ceLeg?.mode ?? null, peLeg?.mode ?? null);
   const bothShort = stateName === "STATE_A_SIDEWAYS";
@@ -2301,8 +2330,8 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
               {legs.length && live == null
                 ? "mark incomplete"
                 : priceStuck
-                  ? `open ${fmtPnl(live ?? 0)} · price stuck · booked ${fmtPnl(bookedThis)}`
-                  : `open ${fmtPnl(live ?? 0)} · booked ${fmtPnl(bookedThis)}`}
+                  ? `trade ${fmtPnl(gross ?? 0)} · price stuck · open ${fmtPnl(live ?? 0)} · booked ${fmtPnl(bookedThis)}`
+                  : `from start · open ${fmtPnl(live ?? 0)} · booked ${fmtPnl(bookedThis)}`}
               {lockFloor > 0 ? ` · floor ${fmtPrice(lockFloor)}` : ""}
             </div>
           </div>
@@ -2517,10 +2546,10 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
             {lockFloor > 0 ? ` Profit floor ${fmtPrice(lockFloor)}.` : " Profit floor is not set."}
             {lockPeak != null ? ` Peak ${fmtPrice(lockPeak)}.` : ""}
             {priceStuck
-              ? " Price stuck. Open MTM is not booking."
+              ? " Price stuck. Target and flip wait for a new Fyers print."
               : gross == null
                 ? " Trade MTM waits for a live price."
-                : ` Open trade MTM ${fmtPnl(gross)}.`}
+                : ` Trade MTM ${fmtPnl(gross)} from this START.`}
           </p>
         </div>
 
@@ -2540,7 +2569,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
                 Each short trails down. The trigger is the trailing low times one plus the saved percent, default 15, save 7 to 15. When that leg prints at the trigger, the buy is twice the short.
                 Half closes the short and half opens a long. That long stops 10% under the buy: a sell of twice the long closes it and opens a new short. After the long is 15% in profit, a 5% pullback from the high books it and sells the far OTM near ₹70.
                 CE and PE are never long together. If the other short flips while one leg is long, that long is sold first and the short flips only after the fill. A loss does not block the next START. A profit of ₹15,000 on the day still closes the card. Timer waits until the set clock. Normal sells on the next tick after START. STOP and 15:15 still flatten. The card price is the broker fill. Slippage of 0.20 to 0.40 is not added again.
-                Step, lock, and trail boxes show the total for the lots box. 1 lot is step ₹1,500, lock ₹1,000, trail ₹1,700. 3 lots rewrites those boxes to ₹4,500, ₹3,000, and ₹5,100. Trail % is not multiplied. A flip's booked loss stays in the mark. The floor only rises, and it starts again when the open trades change. A missing price does not square. SL MTM books the card only in loss. The default is ₹2,500 times the lots box, so 1 lot books at −₹2,500 and 2 lots at −₹5,000. Changing lots rewrites that box and the step, lock, and trail. A number typed in the SL box is the loss that books. A loss before the first lock stays open until that SL. The next START begins a new cycle.
+                Step, lock, and trail boxes show the total for the lots box. 1 lot is step ₹1,500, lock ₹1,000, trail ₹1,700. 3 lots rewrites those boxes to ₹4,500, ₹3,000, and ₹5,100. Trail % is not multiplied. A flip's booked profit or loss stays in the mark until this START is flat. The floor only rises, and the next START begins it again. A missing or stuck price does not flip or square. SL MTM books the card only in loss. The default is ₹2,500 times the lots box, so 1 lot books at −₹2,500 and 2 lots at −₹5,000. Changing lots rewrites that box and the step, lock, and trail. A number typed in the SL box is the loss that books. A loss before the first lock stays open until that SL. The next START begins a new cycle.
               </p>
             ) : (
               <ul className="space-y-1.5">

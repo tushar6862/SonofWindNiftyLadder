@@ -2,7 +2,7 @@
 Fyers Standard (free) data-API budget.
 
 Prime is off, so Quotes + History share one bucket: 5/sec, 50/min, 5000/day.
-This gate stops at 4/sec, 8/min and 1500/day. A fifth call in the same second,
+This gate stops at 4/sec, 30/min and 1500/day. A fifth call in the same second,
 or a 50th in the same minute, never leaves the process. Crossing Fyers' own
 per-minute cap more than three times blocks the account for the rest of the day.
 The websocket does not spend this bucket, so live LTP stays on the socket.
@@ -35,7 +35,7 @@ _OFFICIAL_MIN = 50
 _OFFICIAL_DAY = 5000
 # Stop one step inside those numbers. Env cannot raise them past the free plan.
 _SEC_CAP = min(4, max(1, int(os.environ.get("FYERS_REST_SEC_CAP", "4") or "4")))
-_MIN_CAP = min(40, max(1, int(os.environ.get("FYERS_REST_MIN_CAP", "8") or "8")))
+_MIN_CAP = min(40, max(1, int(os.environ.get("FYERS_REST_MIN_CAP", "30") or "30")))
 _DAY_CAP = min(4500, max(50, int(os.environ.get("FYERS_REST_DAY_CAP", "1500") or "1500")))
 _KEEP_DAYS = 40
 

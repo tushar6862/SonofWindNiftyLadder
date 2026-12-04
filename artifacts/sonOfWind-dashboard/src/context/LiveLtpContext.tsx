@@ -129,6 +129,7 @@ export function peekFyersWsLtp(id: number): number | null {
 export function seedRestLtp(id: number, ltp: number): void {
   if (!Number.isFinite(id) || id <= 0 || !(ltp > 0)) return;
   rememberLiveTick(id, ltp, null, null, true);
+  if (peekLiveLtp(id) === ltp) fyersOwnedIds.add(id);
 }
 
 /** Fires on every last-trade print — paint DOM without waiting for React. */
@@ -178,9 +179,14 @@ function rememberLiveTick(
   const nextBid = bid != null && bid > 0 ? bid : prev?.bid ?? null;
   const nextAsk = ask != null && ask > 0 ? ask : prev?.ask ?? null;
   if (!(nextLtp > 0) && nextBid == null && nextAsk == null) return;
-  // Stale exchange print must never rewind LIVE (SS: stuck 90.00 while XTS already 89.10).
   const prevPrint = prev?.printTs ?? 0;
+  const ltpChanged = nextLtp > 0 && nextLtp !== prev?.ltp;
+  const bookChanged = nextBid !== prev?.bid || nextAsk !== prev?.ask;
+  // A price that just changed stays. REST may replace a number that has sat still.
+  const priceAge = prev && prev.ltp > 0 && prev.ltpAt > 0 ? now - prev.ltpAt : Number.POSITIVE_INFINITY;
+  const restReplacesQuiet = fromRest && priceAge >= SOCKET_LTP_BEATS_REST_MS;
   if (
+    !restReplacesQuiet &&
     printTs != null &&
     printTs > 0 &&
     prevPrint > 0 &&
@@ -190,10 +196,7 @@ function rememberLiveTick(
   ) {
     return;
   }
-  const ltpChanged = nextLtp > 0 && nextLtp !== prev?.ltp;
-  const bookChanged = nextBid !== prev?.bid || nextAsk !== prev?.ask;
-  // Fresh socket print wins. REST only after socket quiet (no forever freeze).
-  if (fromRest && socketBeatsRest(id)) return;
+  if (fromRest && !restReplacesQuiet && prev && prev.ltp > 0) return;
   if (ltpChanged && !fromRest) socketPrintAt.set(id, now);
   const nextPrintTs =
     printTs != null && printTs > 0 ? printTs : ltpChanged && !fromRest ? prevPrint || undefined : prev?.printTs;
@@ -726,6 +729,19 @@ export function LiveLtpProvider({ children }: { children: ReactNode }) {
         // Fyers socket LTP paints first. A Fyers quote may move a price the socket has stopped changing.
         // XTS never paints a token Fyers owns.
         if (fyersLtp && ltpFastRaw != null) {
+          if (!fyersRest) {
+            const prevWs = fyersWsLtp.get(id);
+            const liveNow = peekLiveLtp(id);
+            // The socket repeating its last trade must not wipe a newer Fyers quote.
+            if (
+              prevWs != null &&
+              Math.abs(ltpFastRaw - prevWs) < 0.001 &&
+              liveNow != null &&
+              Math.abs(liveNow - ltpFastRaw) >= 0.01
+            ) {
+              return;
+            }
+          }
           if (fyersRest) {
             const tick = peekLiveTick(id);
             const priceAge = tick && tick.ltpAt > 0 ? performance.now() - tick.ltpAt : Number.POSITIVE_INFINITY;

@@ -291,11 +291,15 @@ _QUOTE_MAX_SYMBOLS = 80
 
 
 def remember_ltp(exchange_instrument_id: int, ltp: float) -> None:
+    """Remember the last price. A repeated print does not make a stuck number look fresh."""
     tid = int(exchange_instrument_id or 0)
     px = float(ltp or 0.0)
     if tid <= 0 or px <= 0:
         return
     with _LAST_PX_LOCK:
+        prev = _LAST_PX.get(tid)
+        if prev is not None and abs(prev[1] - px) < 0.01:
+            return
         _LAST_PX[tid] = (time.monotonic(), px)
 
 
@@ -328,7 +332,7 @@ def quote_iids(exchange_instrument_ids: list[int]) -> dict[str, float]:
             continue
         if tid <= 0 or tid in sym_to_tid.values():
             continue
-        fresh = cached_ltp(tid, _QUOTES_FALLBACK_SEC)
+        fresh = cached_ltp(tid, 1.5)
         if fresh > 0:
             out[str(tid)] = fresh
             continue
