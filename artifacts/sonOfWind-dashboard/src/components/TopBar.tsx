@@ -6,7 +6,7 @@ import { useAuth } from "@/auth/AuthContext";
 import { useLiveHiLo, useLiveSpotDayRef, useTickLtp } from "@/context/LiveLtpContext";
 import { FastLtp } from "@/components/FastLtp";
 import type { ChainResolved } from "@/types/market";
-import { liveAtmStrikeForChain, plausibleSpotPx, spotPxFloor } from "@/lib/liveAtmStrike";
+import { liveAtmStrikeForChain, plausibleSpotPx, spotPxFloor, strikeFromSynthetic } from "@/lib/liveAtmStrike";
 import { fmtPct, fmtPrice } from "@/lib/formatNumber";
 import { useLocation } from "wouter";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -297,14 +297,59 @@ export default function TopBar({
           ? "High/low only since this dashboard connected — waits for Touchline High/Low on the index stream."
           : undefined;
 
-  const atmStrikeDisplay = liveAtmStrike ?? chain?.atmStrike;
+  const seedStrike = liveAtmStrike ?? chain?.atmStrike;
+  const seedRow =
+    chain && seedStrike != null && chain.instrumentMap[String(seedStrike)]
+      ? chain.instrumentMap[String(seedStrike)]
+      : null;
+  const tickCe = useTickLtp(seedRow?.ce ?? null);
+  const tickPe = useTickLtp(seedRow?.pe ?? null);
+  const step = Number(chain?.step) || 50;
+  const listed = chain
+    ? Object.keys(chain.instrumentMap || {})
+        .map((key) => Number(key))
+        .filter((n) => Number.isFinite(n) && n > 0)
+    : [];
+  const seedSyn =
+    typeof seedStrike === "number" && tickCe != null && tickCe > 0 && tickPe != null && tickPe > 0
+      ? seedStrike + tickCe - tickPe
+      : null;
+  const hopRounded = seedSyn != null ? Math.round(seedSyn / step) * step : null;
+  const hopStrike =
+    hopRounded == null
+      ? null
+      : listed.length === 0 || listed.includes(hopRounded)
+        ? hopRounded
+        : listed.reduce(
+            (best, strike) =>
+              Math.abs(strike - (seedSyn ?? hopRounded)) < Math.abs(best - (seedSyn ?? hopRounded)) ? strike : best,
+            listed[0]!,
+          );
+  const hopRow =
+    chain && hopStrike != null && hopStrike !== seedStrike && chain.instrumentMap[String(hopStrike)]
+      ? chain.instrumentMap[String(hopStrike)]
+      : null;
+  const tickCeHop = useTickLtp(hopRow?.ce ?? null);
+  const tickPeHop = useTickLtp(hopRow?.pe ?? null);
+  const synthAtm =
+    typeof seedStrike === "number"
+      ? strikeFromSynthetic({
+          seed: seedStrike,
+          step,
+          strikes: listed,
+          quote: (strike) => {
+            if (strike === seedStrike) return { ce: tickCe, pe: tickPe };
+            if (hopStrike != null && strike === hopStrike) return { ce: tickCeHop, pe: tickPeHop };
+            return null;
+          },
+        })
+      : null;
+  const atmStrikeDisplay = synthAtm?.strike ?? seedStrike;
 
   const atmRow =
     chain && atmStrikeDisplay != null && chain.instrumentMap[String(atmStrikeDisplay)]
       ? chain.instrumentMap[String(atmStrikeDisplay)]
       : null;
-  const tickCe = useTickLtp(atmRow?.ce ?? null);
-  const tickPe = useTickLtp(atmRow?.pe ?? null);
 
   useEffect(() => {
     if (!chain || !fyersAuthed) return;
@@ -315,35 +360,48 @@ export default function TopBar({
     const vixTok = typeof chain.vixInstrumentId === "number" ? chain.vixInstrumentId : 0;
     const optSeg = Number(chain.optionSegment) || 2;
     const options: { exchangeSegment: number; exchangeInstrumentID: number }[] = [];
-    if (atmRow?.ce && atmRow.ce > 0) {
-      options.push({ exchangeSegment: optSeg, exchangeInstrumentID: atmRow.ce });
-    }
-    if (atmRow?.pe && atmRow.pe > 0) {
-      options.push({ exchangeSegment: optSeg, exchangeInstrumentID: atmRow.pe });
-    }
+    const seen = new Set<number>();
+    const pin = (id: number | undefined) => {
+      if (!id || id <= 0 || seen.has(id)) return;
+      seen.add(id);
+      options.push({ exchangeSegment: optSeg, exchangeInstrumentID: id });
+    };
+    pin(seedRow?.ce);
+    pin(seedRow?.pe);
+    pin(atmRow?.ce);
+    pin(atmRow?.pe);
     setFyersTopbarFocus({
       index,
       spot: spotTok > 0 && spotSeg > 0 ? { exchangeSegment: spotSeg, exchangeInstrumentID: spotTok } : null,
       vix: vixTok > 0 ? { exchangeSegment: vixSeg, exchangeInstrumentID: vixTok } : null,
       options,
     });
-  }, [chain, index, fyersAuthed, atmRow?.ce, atmRow?.pe]);
+  }, [chain, index, fyersAuthed, seedRow?.ce, seedRow?.pe, atmRow?.ce, atmRow?.pe]);
 
-  const ceLt = tickCe != null && tickCe > 0 ? tickCe : undefined;
-  const peLt = tickPe != null && tickPe > 0 ? tickPe : undefined;
+  const ceLt =
+    atmStrikeDisplay === seedStrike
+      ? tickCe != null && tickCe > 0
+        ? tickCe
+        : undefined
+      : hopStrike != null && atmStrikeDisplay === hopStrike
+        ? tickCeHop != null && tickCeHop > 0
+          ? tickCeHop
+          : undefined
+        : undefined;
+  const peLt =
+    atmStrikeDisplay === seedStrike
+      ? tickPe != null && tickPe > 0
+        ? tickPe
+        : undefined
+      : hopStrike != null && atmStrikeDisplay === hopStrike
+        ? tickPeHop != null && tickPeHop > 0
+          ? tickPeHop
+          : undefined
+        : undefined;
   const atmStraddle =
     typeof ceLt === "number" && typeof peLt === "number" ? ceLt + peLt : undefined;
-  /** Synthetic future at ATM: K + CE − PE (live LTPs). */
-  const synFut =
-    chain &&
-    typeof atmStrikeDisplay === "number" &&
-    Number.isFinite(atmStrikeDisplay) &&
-    typeof ceLt === "number" &&
-    typeof peLt === "number" &&
-    Number.isFinite(ceLt) &&
-    Number.isFinite(peLt)
-      ? atmStrikeDisplay + ceLt - peLt
-      : undefined;
+  /** Synthetic future. The ATM strike is this price rounded to the chain step. */
+  const synFut = synthAtm != null && typeof synthAtm.synth === "number" && Number.isFinite(synthAtm.synth) ? synthAtm.synth : undefined;
 
   useEffect(() => {
     try {
@@ -459,7 +517,7 @@ export default function TopBar({
             <span className="sow-glass-topbar-stat__label">Syn. Fut.:</span>
             <span
               className="font-bold text-foreground text-[13px]"
-              title="ATM strike + ATM CE LTP − ATM PE LTP (updates with option ticks)."
+              title="Synthetic future is ATM strike + CE − PE. The ATM strike is that price rounded to the chain step."
             >
               {synFut != null && Number.isFinite(synFut) ? fmtPrice(synFut) : "—"}
             </span>

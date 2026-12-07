@@ -12,7 +12,7 @@ export const FLIP = {
   lotsMin: 1,
   lotsMax: 50,
   triggerDefault: 15,
-  triggerMin: 7,
+  triggerMin: 1,
   triggerMax: 15,
   gapKeep: 60,
   reversalPct: 10,
@@ -22,7 +22,6 @@ export const FLIP = {
   maxDailyLoss: 5000,
   /** Combined CE+PE loss that books the card. 1 lot is 2500, 2 lots is 5000. */
   slPerLot: 2500,
-  dailyTarget: 15000,
   slipLow: 0.2,
   slipHigh: 0.4,
   lotSize: { NIFTY: 65, SENSEX: 20 },
@@ -31,7 +30,6 @@ export const FLIP = {
 export const FLIP_CLOCK = {
   stage: 9 * 3600 + 10 * 60,
   open: 9 * 3600 + 15 * 60,
-  shut: 15 * 3600 + 15 * 60,
 } as const;
 
 export type FlipIndex = "NIFTY" | "SENSEX";
@@ -113,7 +111,6 @@ export function istNow(now = new Date()): FlipClock {
 
 export function clockPhase(clock: Pick<FlipClock, "hour" | "minute" | "second">): FlipPhase {
   const secs = clock.hour * 3600 + clock.minute * 60 + clock.second;
-  if (secs >= FLIP_CLOCK.shut) return "shut";
   if (secs >= FLIP_CLOCK.open) return "open";
   if (secs >= FLIP_CLOCK.stage) return "stage";
   return "pre";
@@ -143,8 +140,8 @@ export function entryStrike(stagedAtm: number, liveSpot: number, step = FLIP.str
 
 /**
  * Cycle strike. Synthetic = staged ATM + CE − PE when both premiums are live.
- * Inside 60 points the staged ATM stays. Outside, the synthetic is rounded to 50.
- * With no synthetic, the same 60-point rule uses the live spot.
+ * The ATM strike is that synthetic rounded to 50.
+ * With no synthetic, the staged ATM stays while spot is within 60 points.
  */
 export function cycleStrike(
   stagedAtm: number,
@@ -153,7 +150,10 @@ export function cycleStrike(
   pe: number | null,
 ): number {
   const synth = ce != null && pe != null ? syntheticFuture(stagedAtm, ce, pe) : null;
-  if (synth != null) return entryStrike(stagedAtm, synth);
+  if (synth != null) {
+    const rounded = stageAtm(synth);
+    if (rounded != null) return rounded;
+  }
   if (spot != null && Number.isFinite(spot) && spot > 0) return entryStrike(stagedAtm, spot);
   return stagedAtm;
 }
@@ -304,15 +304,10 @@ export function shouldBookLong(ltp: number | null, exitPx: number | null): boole
 export type DayHalt = "loss" | "target";
 export type FlipEntryMode = "timer" | "normal";
 
-/** Whole-book day line. Loss and target are rupees. Loss comes from the SL box. Target is ₹15,000 per lot. */
-export function dayHaltTick(
-  dayMtm: number | null,
-  lossLine = FLIP.maxDailyLoss,
-  targetLine = FLIP.dailyTarget,
-): DayHalt | null {
+/** Whole-book day line. A profit does not close the card. Loss comes from the SL box. */
+export function dayHaltTick(dayMtm: number | null, lossLine = FLIP.maxDailyLoss): DayHalt | null {
   if (dayMtm == null || !Number.isFinite(dayMtm)) return null;
   if (lossLine > 0 && dayMtm <= -lossLine) return "loss";
-  if (targetLine > 0 && dayMtm >= targetLine) return "target";
   return null;
 }
 
@@ -340,15 +335,14 @@ export function entryClockDraft(text: string): string {
 }
 
 /**
- * Normal sells as soon as START is on, until 15:15.
- * Timer waits until the set clock, then sells. After 15:15 neither sells.
+ * Normal sells as soon as START is on.
+ * Timer waits until the set clock, then sells.
  */
 export function entryDue(
   clock: { hour: number; minute: number; second: number },
   mode: FlipEntryMode,
   timer: string,
 ): boolean {
-  if (clockPhase(clock) === "shut") return false;
   if (mode === "normal") return true;
   const fire = parseEntryClock(timer);
   if (fire == null) return false;
@@ -427,10 +421,10 @@ export function bookedLong(sellFill: number, buyAvg: number, qty: number): numbe
 
 export function parseFlipTrigger(text: string): { ok: true; trigger: number } | { ok: false; error: string } {
   const raw = text.trim();
-  if (!/^\d+$/.test(raw)) return { ok: false, error: "Flip trigger must be a whole number from 7 to 15." };
+  if (!/^\d+$/.test(raw)) return { ok: false, error: `Flip trigger must be a whole number from ${FLIP.triggerMin} to ${FLIP.triggerMax}.` };
   const trigger = Number(raw);
   if (!Number.isInteger(trigger) || trigger < FLIP.triggerMin || trigger > FLIP.triggerMax) {
-    return { ok: false, error: "Flip trigger must be 7 to 15." };
+    return { ok: false, error: `Flip trigger must be ${FLIP.triggerMin} to ${FLIP.triggerMax}.` };
   }
   return { ok: true, trigger };
 }
@@ -640,8 +634,9 @@ export function assertFlipRules(): void {
   if (stageAtm(24326.4) !== 24350) throw new Error("stage round");
   if (entryStrike(24300, 24360) !== 24300) throw new Error("gap 60 keeps staged ATM");
   if (entryStrike(24300, 24361) !== 24350) throw new Error("gap past 60 rerounds");
-  if (cycleStrike(24300, 24320, 120.5, 110.25) !== 24300) throw new Error("synthetic inside 60 keeps the ATM");
-  if (cycleStrike(24300, 24320, 200, 100) !== 24400) throw new Error("synthetic past 60 rounds");
+  if (cycleStrike(24300, 24320, 120.5, 110.25) !== 24300) throw new Error("synthetic rounds to the staged strike");
+  if (cycleStrike(24300, 24320, 160, 100) !== 24350) throw new Error("atm strike is the synthetic round");
+  if (cycleStrike(24300, 24320, 200, 100) !== 24400) throw new Error("synthetic past the step rounds");
   if (cycleStrike(24300, 24370, null, null) !== 24350) throw new Error("missing synthetic uses spot");
   const bracket = atmBracket(24300);
   if (bracket[0] !== 24250 || bracket[1] !== 24300 || bracket[2] !== 24350) throw new Error("bracket");
@@ -705,10 +700,11 @@ export function assertFlipRules(): void {
   if (mtmDrift.mtm !== 2500) throw new Error("a mark that keeps moving is used after the hold");
   const mtmBack = confirmMtm(mtmTwoK.held, 800, 200);
   if (mtmBack.mtm !== 800) throw new Error("a normal mark replaces the ignored jump");
-  const saveOk = parseFlipTrigger("7");
+  const saveOk = parseFlipTrigger("1");
+  const saveMid = parseFlipTrigger("7");
   const saveHi = parseFlipTrigger("15");
-  if (!saveOk.ok || saveOk.trigger !== 7 || !saveHi.ok || saveHi.trigger !== 15) throw new Error("save 7 to 15");
-  if (parseFlipTrigger("6").ok || parseFlipTrigger("16").ok || parseFlipTrigger("15.5").ok) throw new Error("save rejects outside 7 to 15");
+  if (!saveOk.ok || saveOk.trigger !== 1 || !saveMid.ok || saveMid.trigger !== 7 || !saveHi.ok || saveHi.trigger !== 15) throw new Error("save 1 to 15");
+  if (parseFlipTrigger("0").ok || parseFlipTrigger("16").ok || parseFlipTrigger("15.5").ok) throw new Error("save rejects outside 1 to 15");
   const monday = { year: 2026, month: 11, day: 23 };
   const picked = pickFlipExpiry(
     [
@@ -727,7 +723,7 @@ export function assertFlipRules(): void {
   if (clockPhase({ hour: 9, minute: 14, second: 59 }) !== "stage") throw new Error("before 09:15 waits");
   if (clockPhase({ hour: 9, minute: 15, second: 0 }) !== "open") throw new Error("09:15 sells");
   if (clockPhase({ hour: 15, minute: 14, second: 59 }) !== "open") throw new Error("before 15:15 still open");
-  if (clockPhase({ hour: 15, minute: 15, second: 0 }) !== "shut") throw new Error("15:15 flattens");
+  if (clockPhase({ hour: 15, minute: 15, second: 0 }) !== "open") throw new Error("15:15 stays open");
   if (!flipFillCounts(100, 100) || !flipFillCounts(100.4, 100)) throw new Error("broker fill counts, slippage is not added");
   if (flipFillCounts(140, 100)) throw new Error("a far print is not this fill");
 
@@ -787,9 +783,9 @@ export function assertFlipRules(): void {
   if (dayHaltTick(-4999) !== null || dayHaltTick(-5000) !== "loss" || dayHaltTick(-20000) !== "loss") {
     throw new Error("day loss uses the loss line");
   }
-  if (dayHaltTick(14999) !== null || dayHaltTick(15000) !== "target") throw new Error("day target");
-  if (dayHaltTick(-2500, 2500, 15000) !== "loss") throw new Error("1 lot day loss is the SL box");
-  if (dayHaltTick(30000, 5000, 30000) !== "target") throw new Error("day target scales by the lots passed in");
+  if (dayHaltTick(15000) !== null || dayHaltTick(150000) !== null) throw new Error("a profit does not close the day");
+  if (dayHaltTick(-2500, 2500) !== "loss") throw new Error("1 lot day loss is the SL box");
+  if (dayHaltTick(30000, 5000) !== null) throw new Error("a large profit stays open");
   if (nextStreak(0, false) !== 0 || nextStreak(4, false) !== 0) throw new Error("a quiet tick clears the streak");
   if (nextStreak(0, true) !== 1 || nextStreak(4, true) !== 5) throw new Error("five live ticks arm the exit");
   if (parseEntryClock("09:15") !== 9 * 3600 + 15 * 60 || parseEntryClock("9:05") !== 9 * 3600 + 5 * 60) {
@@ -807,7 +803,7 @@ export function assertFlipRules(): void {
   if (msUntilEntry(onBell, "09:15") !== 0) throw new Error("timer is due at the set second");
   if (msUntilEntry(beforeBell, "bad") !== null) throw new Error("timer delay needs a clock");
   if (!entryDue(morning, "normal", "09:15")) throw new Error("normal sells before the timer");
-  if (entryDue({ hour: 15, minute: 15, second: 0 }, "normal", "09:15")) throw new Error("15:15 blocks a new sell");
+  if (!entryDue({ hour: 15, minute: 15, second: 0 }, "normal", "09:15")) throw new Error("15:15 does not block a sell");
   if (dayHaltTick(null) !== null) throw new Error("a missing day price does not exit");
   const otm = pickOtmStrike(
     [
