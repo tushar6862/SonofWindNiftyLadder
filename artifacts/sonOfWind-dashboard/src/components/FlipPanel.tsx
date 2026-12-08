@@ -41,9 +41,9 @@ import {
   parseFlipLock,
   parseEntryClock,
   parseFlipLots,
+  parseFlipReversal,
   parseFlipTrigger,
   parseSlMtm,
-  pickOtmStrike,
   profitLockTick,
   readFlipLock,
   reversalTrigger,
@@ -101,11 +101,11 @@ type OpenLeg = {
   buyAvg: number | null;
   /** Long only. Empty until the premium is 15% above the buy. */
   trailHigh: number | null;
-  /** Long stop, 10% under the buy. Zero while the leg is short. */
+  /** Long stop, the saved reversal percent under the buy. Zero while the leg is short. */
   reversal: number;
 };
 
-/** After a long books profit, sell this far OTM until it fills. restoreStrike sells that strike again. */
+/** After a long books, sell that same strike again until it fills. */
 type Rebalance = {
   index: FlipIndex;
   side: FlipSide;
@@ -149,6 +149,7 @@ type OrderSent = {
 type SessionStore = {
   sessionDate: string;
   triggerPct: number;
+  reversalPct: number;
   lots: number;
   lock: FlipLockParams;
   lockFloor: number;
@@ -184,10 +185,12 @@ function emptyStore(
   entryClock = "09:15",
   slMtm: number = defaultSlMtm(lots),
   slPerLot: number = FLIP.slPerLot,
+  reversalPct: number = FLIP.reversalPct,
 ): SessionStore {
   return {
     sessionDate: today,
     triggerPct,
+    reversalPct,
     lots,
     lock,
     lockFloor: 0,
@@ -237,11 +240,11 @@ function hotterFlip(legs: readonly OpenLeg[]): OpenLeg | null {
   return best;
 }
 
-function legTape(leg: OpenLeg): string {
+function legTape(leg: OpenLeg, reversalPct: number): string {
   if (leg.mode === "short") {
     return `${fmtStrike(leg.strike)} · short · low ${fmtPrice(leg.trailLow)} · trigger ${fmtPrice(leg.trigger)}`;
   }
-  const stop = leg.buyAvg != null ? reversalTrigger(leg.buyAvg) : 0;
+  const stop = leg.buyAvg != null ? reversalTrigger(leg.buyAvg, reversalPct) : 0;
   const exit = longExitPx(leg.trailHigh);
   const trail =
     exit != null && leg.trailHigh != null ? `high ${fmtPrice(leg.trailHigh)} · exit ${fmtPrice(exit)}` : "trail arms +15%";
@@ -499,6 +502,8 @@ function loadStore(): SessionStore {
     const parsed = JSON.parse(raw) as Partial<SessionStore>;
     const saved = parseFlipTrigger(String(parsed.triggerPct ?? FLIP.triggerDefault));
     const triggerPct = saved.ok ? saved.trigger : FLIP.triggerDefault;
+    const savedReversal = parseFlipReversal(String(parsed.reversalPct ?? FLIP.reversalPct));
+    const reversalPct = savedReversal.ok ? savedReversal.reversal : FLIP.reversalPct;
     const lock = readFlipLock(parsed.lock);
     const lotsParsed = parseFlipLots(String(parsed.lots ?? FLIP.lots));
     const lots = lotsParsed.ok ? lotsParsed.lots : FLIP.lots;
@@ -512,13 +517,15 @@ function loadStore(): SessionStore {
       FLIP.slPerLot;
     const slMtm = Number(totalBox(slPerLot, lots));
     if (parsed.sessionDate !== clock.date) {
-      return emptyStore(clock.date, triggerPct, lock, lots, readVenue(parsed.venue, false), entryMode, entryClock, slMtm, slPerLot);
+      return emptyStore(clock.date, triggerPct, lock, lots, readVenue(parsed.venue, false), entryMode, entryClock, slMtm, slPerLot, reversalPct);
     }
     const legs = (Array.isArray(parsed.legs) ? parsed.legs : [])
       .map((row) => {
         const leg = readLeg(row);
-        if (!leg || leg.mode !== "short") return leg;
-        return { ...leg, trigger: triggerPx(leg.trailLow, triggerPct) };
+        if (!leg) return leg;
+        if (leg.mode === "short") return { ...leg, trigger: triggerPx(leg.trailLow, triggerPct) };
+        if (leg.mode === "long" && leg.buyAvg != null) return { ...leg, reversal: reversalTrigger(leg.buyAvg, reversalPct) };
+        return leg;
       })
       .filter((leg): leg is OpenLeg => leg != null)
       .slice(0, 2);
@@ -533,6 +540,7 @@ function loadStore(): SessionStore {
     return {
       sessionDate: clock.date,
       triggerPct,
+      reversalPct,
       lots,
       lock,
       lockFloor: Number(parsed.lockFloor) > 0 ? Number(parsed.lockFloor) : 0,
@@ -681,6 +689,8 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
 
   const [triggerPct, setTriggerPct] = useState(initial.triggerPct);
   const [draftTrigger, setDraftTrigger] = useState(String(initial.triggerPct));
+  const [reversalPct, setReversalPct] = useState(initial.reversalPct);
+  const [draftReversal, setDraftReversal] = useState(String(initial.reversalPct));
   const [lots, setLots] = useState(initial.lots);
   const [draftLots, setDraftLots] = useState(String(initial.lots));
   const [lockParams, setLockParams] = useState<FlipLockParams>(initial.lock);
@@ -717,6 +727,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const [markTick, setMarkTick] = useState(0);
 
   const triggerRef = useRef(triggerPct);
+  const reversalRef = useRef(reversalPct);
   const lotsRef = useRef(lots);
   const lockParamsRef = useRef(lockParams);
   const floorRef = useRef(lockFloor);
@@ -757,6 +768,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const sessionDateRef = useRef(initial.sessionDate);
   const shownRef = useRef(0);
   triggerRef.current = triggerPct;
+  reversalRef.current = reversalPct;
   lotsRef.current = lots;
   lockParamsRef.current = lockParams;
   floorRef.current = lockFloor;
@@ -849,6 +861,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
     const store: SessionStore = {
       sessionDate: sessionDateRef.current,
       triggerPct,
+      reversalPct,
       lots,
       lock: lockParams,
       lockFloor,
@@ -876,7 +889,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
     } catch {
       /* ignore quota */
     }
-  }, [triggerPct, lots, lockParams, lockFloor, lockPeak, cycleBase, legs, pairLock, stagedAtm, stagedSpot, realized, started, dayClosed, halt, rebalance, venue, entryMode, entryClock, slMtm, slPerLot, logs]);
+  }, [triggerPct, reversalPct, lots, lockParams, lockFloor, lockPeak, cycleBase, legs, pairLock, stagedAtm, stagedSpot, realized, started, dayClosed, halt, rebalance, venue, entryMode, entryClock, slMtm, slPerLot, logs]);
 
   useEffect(() => {
     const name = flipIndex(index);
@@ -1382,7 +1395,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
           buyAvg: sent.fillPx,
           trigger: 0,
           trailHigh: null,
-          reversal: reversalTrigger(sent.fillPx),
+          reversal: reversalTrigger(sent.fillPx, reversalRef.current),
         };
         commitLegs(legsRef.current.map((row) => (row.iid === live.iid ? nextLeg : row)));
         bookLeg(nextLeg);
@@ -1404,7 +1417,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
     [addRealized, commitLegs, commitRebalance, logState, pushLog, sendOrder],
   );
 
-  /** Sell the far OTM whose premium is nearest ₹70 and trail that new short. */
+  /** Sell the strike that was just booked, and trail that new short. */
   const sellOtm = useCallback(async () => {
     const job = rebalanceRef.current;
     if (!job) return;
@@ -1414,38 +1427,23 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
     }
     const book = loadedRef.current;
     if (!book || book.index !== job.index) {
-      note("otm", "Chain is not ready. The ₹70 OTM sell waits.", "info");
+      note("otm", "Chain is not ready. The same-strike sell waits.", "info");
       return;
     }
-    const restore = job.restoreStrike != null && job.restoreStrike > 0 ? job.restoreStrike : null;
-    let strike = restore;
-    if (strike == null) {
-      const quotes: { strike: number; px: number | null }[] = [];
-      for (const [key, row] of Object.entries(book.chain.instrumentMap ?? {})) {
-        const strikeNo = Number(key);
-        if (!(strikeNo > 0) || !row) continue;
-        const quoteIid = job.side === "CE" ? row.ce : row.pe;
-        quotes.push({ strike: strikeNo, px: livePrint(quoteIid) });
-      }
-      strike = pickOtmStrike(quotes, job.side, spotNow(book.chain) ?? shownSpot(book.chain) ?? job.anchor, FLIP.otmPremium, job.anchor);
-      if (strike == null) {
-        note("otm", `${job.side} OTM near ${FLIP.otmPremium} has no live quote. Sell waits.`, "info");
-        return;
-      }
-    }
-    if (!(strike != null && strike > 0)) return;
+    const strike = job.restoreStrike != null && job.restoreStrike > 0 ? job.restoreStrike : job.anchor;
+    if (!(strike > 0)) return;
     const row = rowAt(book.chain, strike);
     if (!row) return;
     const iid = job.side === "CE" ? row.ce : row.pe;
     const rate = livePrint(iid) ?? displayPx(iid);
-    const blind = restore != null && venueRef.current === "live" && !(rate != null && rate > 0);
-    const sent = await sendOrder("SELL", iid, job.qty, job.segment, blind, rate, restore != null);
+    const blind = venueRef.current === "live" && !(rate != null && rate > 0);
+    const sent = await sendOrder("SELL", iid, job.qty, job.segment, blind, rate, true);
     if (!sent.counted || sent.fillPx == null || sent.filledQty <= 0) {
       pushLog(
-        `Not booked. ${restore != null ? "RESTORE" : "OTM"} SELL ${job.side} ${fmtStrike(strike)} rate ${sent.rate == null ? "—" : fmtPrice(sent.rate)}. ${sent.error || ""}`.trim(),
+        `Not booked. SELL ${job.side} ${fmtStrike(strike)} again. Rate ${sent.rate == null ? "—" : fmtPrice(sent.rate)}. ${sent.error || ""}`.trim(),
         "error",
       );
-      backoffRef.current = Date.now() + (restore != null ? 250 : ORDER_BACKOFF_MS);
+      backoffRef.current = Date.now() + 250;
       return;
     }
     const qty = Math.min(sent.filledQty, job.qty);
@@ -1460,9 +1458,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
     bookLeg(leg);
     notedRef.current.delete("otm");
     pushLog(
-      restore != null
-        ? `RESTORE SELL ${job.side} ${fmtStrike(strike)} fill ${fmtPrice(sent.fillPx)} qty ${fmtQty(qty)}.`
-        : `OTM SELL ${job.side} ${fmtStrike(strike)} fill ${fmtPrice(sent.fillPx)} qty ${fmtQty(qty)}. Near ${FLIP.otmPremium}.`,
+      `SELL ${job.side} ${fmtStrike(strike)} again. Fill ${fmtPrice(sent.fillPx)} qty ${fmtQty(qty)}.`,
       "entry",
     );
     logState();
@@ -1590,7 +1586,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         }
         if (leg.mode !== "long" || leg.buyAvg == null) continue;
         const high = nextLongTrail(leg.buyAvg, leg.trailHigh, ltp, pct);
-        const reversal = reversalTrigger(leg.buyAvg);
+        const reversal = reversalTrigger(leg.buyAvg, reversalRef.current);
         if (high !== leg.trailHigh || reversal !== leg.reversal) {
           trailChanged = true;
           trailed = trailed.map((row) => (row.iid === leg.iid ? { ...row, trailHigh: high, reversal } : row));
@@ -1724,7 +1720,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
             heldCross(`rev:${leg.iid}`, false);
             return false;
           }
-          const hot = shouldReverse("long", decisionPx(leg.iid), reversalTrigger(leg.buyAvg ?? 0));
+          const hot = shouldReverse("long", decisionPx(leg.iid), reversalTrigger(leg.buyAvg ?? 0, reversalRef.current));
           if (!hot) heldCross(`rev:${leg.iid}`, false);
           return heldCross(`rev:${leg.iid}`, hot);
         });
@@ -1738,7 +1734,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         }
         const booking = longs.find((leg) => {
           const ltp = decisionPx(leg.iid);
-          const stop = reversalTrigger(leg.buyAvg ?? 0);
+          const stop = reversalTrigger(leg.buyAvg ?? 0, reversalRef.current);
           const crash = leg.trailHigh != null && shouldReverse("long", ltp, stop);
           const hot = (ltp != null && ltp > stop && shouldBookLong(ltp, longExitPx(leg.trailHigh))) || crash;
           if (!hot) heldCross(`book:${leg.iid}`, false);
@@ -1746,14 +1742,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
         });
         if (booking) {
           await run(async () => {
-            const job: Rebalance = {
-              index: booking.index,
-              side: booking.side,
-              qty: booking.qty,
-              segment: booking.segment,
-              expiry: booking.expiry,
-              anchor: booking.strike,
-            };
+            const job = restoreJob(booking, booking.qty);
             const closed = await closeLong(booking, "Long exit");
             if (!closed) return;
             commitRebalance(job);
@@ -2055,6 +2044,11 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
       toast({ title: "Flip settings", description: parsed.error, variant: "destructive" });
       return;
     }
+    const parsedReversal = parseFlipReversal(draftReversal);
+    if (!parsedReversal.ok) {
+      toast({ title: "Flip settings", description: parsedReversal.error, variant: "destructive" });
+      return;
+    }
     const locked = parseFlipLock({
       step1PerLot: perLotBox(moneyBoxes.step1PerLot, parsedLots.lots),
       lockPerLot: perLotBox(moneyBoxes.lockPerLot, parsedLots.lots),
@@ -2072,11 +2066,13 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
       return;
     }
     triggerRef.current = parsed.trigger;
+    reversalRef.current = parsedReversal.reversal;
     lotsRef.current = parsedLots.lots;
     lockParamsRef.current = locked.params;
     slPerLotRef.current = slPer;
     slMtmRef.current = slTotal;
     setTriggerPct(parsed.trigger);
+    setReversalPct(parsedReversal.reversal);
     setLots(parsedLots.lots);
     setLockParams(locked.params);
     setSlPerLot(slPer);
@@ -2088,13 +2084,15 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
       lockPerLot: totalBox(locked.params.lockPerLot, parsedLots.lots),
       trailPerLot: totalBox(locked.params.trailPerLot, parsedLots.lots),
     });
-    const next = legsRef.current.map((leg) =>
-      leg.mode === "short" ? { ...leg, trigger: triggerPx(leg.trailLow, parsed.trigger) } : leg,
-    );
+    const next = legsRef.current.map((leg) => {
+      if (leg.mode === "short") return { ...leg, trigger: triggerPx(leg.trailLow, parsed.trigger) };
+      if (leg.mode === "long" && leg.buyAvg != null) return { ...leg, reversal: reversalTrigger(leg.buyAvg, parsedReversal.reversal) };
+      return leg;
+    });
     commitLegs(next);
     const levels = liveLockLevels(locked.params, parsedLots.lots);
     pushLog(
-      `Settings saved. ${parsedLots.lots} lots. Flip ${parsed.trigger}%. Step ${fmtPrice(levels.step1)}, lock ${fmtPrice(levels.lock)}, trail ${fmtPrice(levels.trail)} at ${locked.params.trailPercent}%. SL ${fmtPrice(slTotal)} for both legs.`,
+      `Settings saved. ${parsedLots.lots} lots. Flip ${parsed.trigger}%. Reversal ${parsedReversal.reversal}%. Step ${fmtPrice(levels.step1)}, lock ${fmtPrice(levels.lock)}, trail ${fmtPrice(levels.trail)} at ${locked.params.trailPercent}%. SL ${fmtPrice(slTotal)} for both legs.`,
       "info",
     );
     toast({ title: "Flip settings", description: "Saved. The boxes are the total for these lots." });
@@ -2269,6 +2267,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
   const draftDirty =
     draftLots !== String(lots) ||
     draftTrigger !== String(triggerPct) ||
+    draftReversal !== String(reversalPct) ||
     lockDraft.step1PerLot !== savedLock.step1PerLot ||
     lockDraft.lockPerLot !== savedLock.lockPerLot ||
     lockDraft.trailPerLot !== savedLock.trailPerLot ||
@@ -2282,18 +2281,16 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
             : bothShort
               ? "STATE_A_SIDEWAYS. Each short trails down. A 15% rebound buys twice that short and leaves it long."
               : stateName === "STATE_B_BULLISH"
-                ? "STATE_B_BULLISH. CE long stops 10% under its buy. PE stays short. Both cannot be long."
+                ? `STATE_B_BULLISH. CE long stops ${reversalPct}% under its buy. PE stays short. Both cannot be long.`
                 : stateName === "STATE_C_BEARISH"
-                  ? "STATE_C_BEARISH. PE long stops 10% under its buy. CE stays short. Both cannot be long."
+                  ? `STATE_C_BEARISH. PE long stops ${reversalPct}% under its buy. CE stays short. Both cannot be long.`
                   : ceLeg?.mode === "long" || peLeg?.mode === "long"
-                    ? "One leg is long. Its stop is 10% under the buy. The other side is flat until the ₹70 OTM sell fills."
+                    ? `One leg is long. Its stop is ${reversalPct}% under the buy. After it books, that same strike is sold again.`
                     : pairLock && !legs.length
                       ? `Armed ${fmtStrike(pairLock.strike)}. Sell at ${entryClock}.`
                       : legs.length || rebalance
                     ? rebalance
-                      ? rebalance.restoreStrike
-                        ? `Selling ${rebalance.side} ${fmtStrike(rebalance.restoreStrike)} again so the other leg is not left alone.`
-                        : `Selling the far ${rebalance.side} near ₹${FLIP.otmPremium} to rebuild the short.`
+                      ? `Selling ${rebalance.side} ${fmtStrike(rebalance.restoreStrike ?? rebalance.anchor)} again.`
                       : "One leg is open. The other sell is still working. A new straddle waits until the card is flat."
                     : entryMode === "normal"
                       ? "Normal. Flat card. Selling on the next tick."
@@ -2321,7 +2318,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
             </div>
             <div className="n930-meta">
               {ceLeg
-                ? legTape(ceLeg)
+                ? legTape(ceLeg, reversalPct)
                 : previewStrike
                   ? `${fmtStrike(previewStrike)} · watch`
                   : chainNote || "—"}
@@ -2334,7 +2331,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
             </div>
             <div className="n930-meta">
               {peLeg
-                ? legTape(peLeg)
+                ? legTape(peLeg, reversalPct)
                 : previewStrike
                   ? `${fmtStrike(previewStrike)} · watch`
                   : chainNote || "—"}
@@ -2371,7 +2368,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
             <div className="n930-px">{loaded?.expiry.label ?? (name ? "…" : "—")}</div>
             <div className="n930-meta">
               {qtyLabel}
-              {` · trigger ${triggerPct}%`}
+              {` · trigger ${triggerPct}% · reversal ${reversalPct}%`}
               {venue === "demo" ? " · Demo" : " · XTS"}
               {chainNote ? ` · ${chainNote}` : ""}
             </div>
@@ -2481,6 +2478,15 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
                 className="ramsetu-glass-select cd-field__control"
               />
             </Field>
+            <Field label="Reversal %">
+              <input
+                aria-label="Reversal percent"
+                inputMode="numeric"
+                value={draftReversal}
+                onChange={(e) => setDraftReversal(e.target.value.replace(/[^\d]/g, "").slice(0, 2))}
+                className="ramsetu-glass-select cd-field__control"
+              />
+            </Field>
             <Field label="Step 1 ₹">
               <input
                 aria-label="Step 1 trigger"
@@ -2534,7 +2540,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
             <span className="cd-params__note">
               {draftDirty
                 ? "Not saved. The open trade still uses the last Save."
-                : "Boxes are the total for the lots. Trail % is not multiplied. SL closes when both legs together reach that loss."}
+                : "Boxes are the total for the lots. Trail % is not multiplied. Reversal % is the long stop under the buy. SL closes when both legs together reach that loss."}
             </span>
             <button type="button" onClick={saveParameters} className="ramsetu-glass-exec">
               Save
@@ -2562,7 +2568,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
                     LTP {leg ? <FlipPx iid={leg.iid} /> : watch != null ? fmtPrice(watch) : "—"}
                     {leg?.mode === "short" ? ` · sold ${fmtPrice(leg.sellFill)} · low ${fmtPrice(leg.trailLow)} · trigger ${fmtPrice(leg.trigger)} · qty ${fmtQty(leg.qty)}` : ""}
                     {leg?.mode === "long" && leg.buyAvg != null
-                      ? ` · avg ${fmtPrice(leg.buyAvg)} · stop ${fmtPrice(reversalTrigger(leg.buyAvg))} · ${leg.trailHigh != null && longExitPx(leg.trailHigh) != null ? `high ${fmtPrice(leg.trailHigh)} · exit ${fmtPrice(longExitPx(leg.trailHigh) ?? 0)}` : `trail arms +${triggerPct}%`} · qty ${fmtQty(leg.qty)}`
+                      ? ` · avg ${fmtPrice(leg.buyAvg)} · stop ${fmtPrice(reversalTrigger(leg.buyAvg, reversalPct))} · ${leg.trailHigh != null && longExitPx(leg.trailHigh) != null ? `high ${fmtPrice(leg.trailHigh)} · exit ${fmtPrice(longExitPx(leg.trailHigh) ?? 0)}` : `trail arms +${triggerPct}%`} · qty ${fmtQty(leg.qty)}`
                       : ""}
                     {mark != null ? ` · mark ${fmtPnl(mark)}` : ""}
                   </div>
@@ -2596,7 +2602,7 @@ export default function FlipPanel({ index, active }: { index: IndexName; active:
                 The session opens at 09:15 IST and is not closed at 15:15. START before the clock stages the ATM and sells on that second, including 09:15:00, without waiting for the first print. After the clock a flat card sells on the next tick.
                 The ATM strike is the synthetic future rounded to 50. Spot is used only when CE and PE are not both quoted, and then the staged strike stays while spot is within 60 points. A blank or zero is not a quote. The timer sell still goes out on the set second.
                 Each short trails down. The trigger is the trailing low times one plus the saved percent, default 15, save 1 to 15. When that leg prints at the trigger, the buy is twice the short.
-                Half closes the short and half opens a long. That long stops 10% under the buy: a sell of twice the long closes it and opens a new short. After the long is 15% in profit, a 5% pullback from the high books it and sells the far OTM near ₹70.
+                Half closes the short and half opens a long. That long stops the saved Reversal % under the buy, default 5, save 1 to 15. Buy 100 at 5% stops at 95: a sell of twice the long closes it and opens a new short. After the long is the flip-trigger percent in profit, a 5% pullback from the high books it and sells that same strike again.
                 CE and PE are never long together. If the other short flips while one leg is long, that long is sold first and the short flips only after the fill. A loss does not block the next START. A profit does not close the card. Timer waits until the set clock. Normal sells on the next tick after START. STOP still flattens. The card price is the broker fill. Slippage of 0.20 to 0.40 is not added again.
                 Step, lock, and trail boxes show the total for the lots box. 1 lot is step ₹1,500, lock ₹1,000, trail ₹1,700. 3 lots rewrites those boxes to ₹4,500, ₹3,000, and ₹5,100. Trail % is not multiplied. A flip's booked profit or loss stays in the mark until this START is flat. The floor only rises, and the next START begins it again. A missing or stuck price does not flip or square. SL MTM books the card only in loss. The default is ₹2,500 times the lots box, so 1 lot books at −₹2,500 and 2 lots at −₹5,000. Changing lots rewrites that box and the step, lock, and trail. A number typed in the SL box is the loss that books. A loss before the first lock stays open until that SL. The next START begins a new cycle.
               </p>

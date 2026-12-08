@@ -1,7 +1,7 @@
 /**
  * Flip desk — TASF v1.0 / TRIDENT LION.
  * NIFTY or SENSEX ATM straddle. A short trails down and flips long on the rebound.
- * A long stops 10% under its buy, or books after a 5% pullback from a high that armed at +15%.
+ * A long stops the saved reversal percent under its buy, default 5, or books after a 5% pullback from a high that armed at the flip-trigger percent.
  * Only one leg is long at a time. The card price is the broker fill.
  * Slippage 0.20–0.40 is display only and is never added to a fill.
  */
@@ -15,7 +15,9 @@ export const FLIP = {
   triggerMin: 1,
   triggerMax: 15,
   gapKeep: 60,
-  reversalPct: 10,
+  reversalPct: 5,
+  reversalMin: 1,
+  reversalMax: 15,
   longArmPct: 15,
   longPullPct: 5,
   otmPremium: 70,
@@ -262,9 +264,22 @@ export function splitFlipBuy(shortQty: number, filledQty: number): { cover: numb
   return { cover, longQty: Math.max(0, got - shortQty), shortLeft: shortQty - cover };
 }
 
-/** A long's stop. Buy 100 with a 10% reversal is 90. */
-export function reversalTrigger(buyAvg: number): number {
-  return round2(buyAvg * (1 - FLIP.reversalPct / 100));
+/** A long's stop. Buy 100 with the default 5% reversal is 95. A saved 10% is 90. */
+export function reversalTrigger(buyAvg: number, reversalPct = FLIP.reversalPct): number {
+  const pct = Number.isFinite(reversalPct) && reversalPct > 0 ? reversalPct : FLIP.reversalPct;
+  return round2(buyAvg * (1 - pct / 100));
+}
+
+export function parseFlipReversal(text: string): { ok: true; reversal: number } | { ok: false; error: string } {
+  const raw = text.trim();
+  if (!/^\d+$/.test(raw)) {
+    return { ok: false, error: `Reversal must be a whole number from ${FLIP.reversalMin} to ${FLIP.reversalMax}.` };
+  }
+  const reversal = Number(raw);
+  if (!Number.isInteger(reversal) || reversal < FLIP.reversalMin || reversal > FLIP.reversalMax) {
+    return { ok: false, error: `Reversal must be ${FLIP.reversalMin} to ${FLIP.reversalMax}.` };
+  }
+  return { ok: true, reversal };
 }
 
 export function shouldReverse(mode: FlipMode, ltp: number | null, reversal: number): boolean {
@@ -757,7 +772,13 @@ export function assertFlipRules(): void {
   if (parseFlipLock(draftFromLock(lock)).ok !== true) throw new Error("default lock saves");
   if (parseFlipLock({ ...draftFromLock(lock), trailPercent: "0" }).ok) throw new Error("trail percent rejects 0");
 
-  if (reversalTrigger(100) !== 90 || reversalTrigger(140) !== 126) throw new Error("reversal is 10 percent under the buy");
+  if (reversalTrigger(100) !== 95 || reversalTrigger(140) !== 133) throw new Error("reversal default is 5 percent under the buy");
+  if (reversalTrigger(100, 10) !== 90 || reversalTrigger(140, 10) !== 126) throw new Error("reversal uses the saved percent");
+  if (reversalTrigger(107, 5) !== 101.65) throw new Error("reversal paise");
+  const revOk = parseFlipReversal("5");
+  const revTen = parseFlipReversal("10");
+  if (!revOk.ok || revOk.reversal !== 5 || !revTen.ok || revTen.reversal !== 10) throw new Error("reversal saves 1 to 15");
+  if (parseFlipReversal("0").ok || parseFlipReversal("16").ok || parseFlipReversal("5.5").ok) throw new Error("reversal rejects outside 1 to 15");
   if (!shouldReverse("long", 90, 90) || shouldReverse("long", 90.01, 90) || shouldReverse("short", 80, 90)) {
     throw new Error("reversal fires only for a long at the stop");
   }

@@ -602,6 +602,32 @@ def fyers_quotes():
         return jsonify({"ok": False, "error": str(e), "ltpMap": {}}), 200
 
 
+@app.post("/api/vwap/ohlc4")
+def vwap_ohlc4():
+    """OHLC4 session VWAP for the Nifty option tokens on the Standard VWAP desk."""
+    username = (_current_user() or "").strip().upper()
+    if not username:
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    data = request.get_json(silent=True) or {}
+    raw_ids = data.get("instrumentIds") or data.get("instruments") or []
+    ids: list[int] = []
+    if isinstance(raw_ids, list):
+        for item in raw_ids[:8]:
+            try:
+                if isinstance(item, dict):
+                    ids.append(int(item.get("exchangeInstrumentID") or item.get("exchangeInstrumentId") or 0))
+                else:
+                    ids.append(int(item or 0))
+            except (TypeError, ValueError):
+                continue
+    try:
+        from market.ohlc4_vwap import vwap_for_iids
+
+        return jsonify({"ok": True, "rows": vwap_for_iids(ids)})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e), "rows": []}), 200
+
+
 @app.post("/api/fyers/topbar_focus")
 def fyers_topbar_focus():
     """Pin Spot + VIX + ATM CE/PE so TopBar metrics paint from Fyers."""

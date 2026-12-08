@@ -3844,9 +3844,13 @@ body.sow-has-dashboard-bg {
 
 .cd-params__grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 12px 14px;
   align-items: end;
+}
+
+.cd-params__grid--vwap {
+  grid-template-columns: repeat(2, minmax(0, 180px));
 }
 
 .cd-field {

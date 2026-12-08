@@ -3,9 +3,11 @@ import type { IndexName } from "@/pages/Dashboard";
 import { apiFetch } from "@/lib/backend";
 import { toast } from "@/hooks/use-toast";
 import FlipPanel from "@/components/FlipPanel";
+import StandardVwapPanel from "@/components/StandardVwapPanel";
 import { bumpPositionsRefresh } from "@/lib/ixPortfolio";
 
 export default function OptionsChain({ index }: { index: IndexName }) {
+  const [tab, setTab] = useState<"flip" | "vwap">("flip");
   const [exitBusy, setExitBusy] = useState(false);
   const [exitSelected, setExitSelected] = useState<25 | 50 | 75 | 100 | null>(null);
 
@@ -49,13 +51,27 @@ export default function OptionsChain({ index }: { index: IndexName }) {
   return (
     <div className="flex flex-col flex-1 min-h-0 min-w-0 w-full h-full overflow-hidden sow-glass-shell border-l border-border/50">
       <div className="sow-glass-tabs shrink-0">
-        <button type="button" className="sow-glass-tab sow-glass-tab--active">
+        <button
+          type="button"
+          className={`sow-glass-tab${tab === "flip" ? " sow-glass-tab--active" : ""}`}
+          onClick={() => setTab("flip")}
+        >
           Flip
+        </button>
+        <button
+          type="button"
+          className={`sow-glass-tab${tab === "vwap" ? " sow-glass-tab--active" : ""}`}
+          onClick={() => setTab("vwap")}
+        >
+          Nifty Standard VWAP
         </button>
       </div>
 
-      <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
-        <FlipPanel index={index} active />
+      <div className={tab === "flip" ? "flex flex-1 min-h-0 flex-col overflow-hidden" : "hidden"}>
+        <FlipPanel index={index} active={tab === "flip"} />
+      </div>
+      <div className={tab === "vwap" ? "flex flex-1 min-h-0 flex-col overflow-hidden" : "hidden"}>
+        <StandardVwapPanel index={index} active={tab === "vwap"} />
       </div>
 
       <div className="sow-footer-scroll sow-glass-footer-bar w-full min-w-0 shrink-0 text-[11px]">
