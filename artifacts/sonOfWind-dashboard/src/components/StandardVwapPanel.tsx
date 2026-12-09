@@ -14,7 +14,7 @@ import { fmtPnl, fmtPrice, fmtQty } from "@/lib/formatNumber";
 import { apiFetch } from "@/lib/backend";
 import { bumpPositionsRefresh, clearLocalPosition, setLocalLongPosition, setLocalShortPosition } from "@/lib/ixPortfolio";
 import { subscribeMdTouchline } from "@/lib/mdRegistry";
-import { plausibleSpotPx, strikeFromSynthetic } from "@/lib/liveAtmStrike";
+import { plausibleSpotPx } from "@/lib/liveAtmStrike";
 import { ixOrderRejectedMessage, xtsOwnOrderFill } from "@/lib/xtsOrder";
 import { toast } from "@/hooks/use-toast";
 import type { IndexName } from "@/pages/Dashboard";
@@ -51,6 +51,7 @@ import {
   scaleTotalBox,
   strikeLockSecs,
   totalBox,
+  vwapAtmFromSynthetic,
   vwapClockDraft,
   vwapDecision,
   vwapEntryDue,
@@ -242,7 +243,7 @@ function chainStrikes(chain: ChainResolved): number[] {
 }
 
 function strikeOnChain(chain: ChainResolved, seed: number, px: (iid: number) => number | null): { strike: number; synth: number | null } {
-  return strikeFromSynthetic({
+  return vwapAtmFromSynthetic({
     seed,
     step: Number(chain.step) || FLIP.strikeStep,
     strikes: chainStrikes(chain),
@@ -1292,6 +1293,7 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
   const qtyLabel = `${lots} × ${FLIP.lotSize.NIFTY} = ${fmtQty(sellQuantity("NIFTY", lots))}`;
 
   const cardLine = (leg: OpenLeg | null, iid: number, ltp: number | null, mark: number | null, print: VwapPrint | undefined) => {
+    const band = ltp != null && print?.vwap != null ? priceBand(ltp, print.vwap) : null;
     return (
       <>
         <div className={`text-[14px] font-extrabold tabular-nums ${leg?.side === "PE" ? "ramsetu-glass-table__strike--pe" : "text-cd-green"}`}>
@@ -1303,7 +1305,7 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
           {mark != null ? ` · MTM ${fmtPnl(mark)}` : leg ? " · MTM —" : ""}
           {print?.vwap != null ? ` · VWAP ${fmtPrice(print.vwap)}` : " · VWAP —"}
           {leg ? ` · qty ${fmtQty(leg.qty)}` : ""}
-          {ltp != null && print?.vwap != null ? (ltp > print.vwap ? " · above" : ltp < print.vwap ? " · below" : " · on vwap") : ""}
+          {ltp != null && print?.vwap != null ? (band === "above" ? " · above" : band === "below" ? " · below" : " · on vwap") : ""}
         </div>
       </>
     );
@@ -1504,7 +1506,7 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
           <div className="min-h-0 flex-1 overflow-auto">
             {!logs.length ? (
               <p className="text-[14px] font-semibold leading-snug text-foreground/80">
-                NIFTY only. ATM is the synthetic future rounded to 50. Timer START before 09:15 locks that strike at 09:14:55. At 09:15:00 the desk only watches CE and PE. It does not sell the straddle. Normal START watches the current synthetic ATM on the next tick. STOP books whatever is open at market.
+                NIFTY only. ATM follows the synthetic band: 25975 to 26025 locks 26000, and 26026 to 26074 locks 26050. Timer START before 09:15 locks that strike at 09:14:55. At 09:15:00 the desk only watches CE and PE. It does not sell the straddle. Normal START watches the current synthetic ATM on the next tick. STOP books whatever is open at market.
                 Each strike needs one cross of its own OHLC4 VWAP before it trades. A cross above buys that strike. A cross below sells it. CE and PE do not have to trade together. If only one crosses, only that strike stays open. After the position is open, an opposite cross flips it: the order is twice the open quantity, the old side books, and the same lot stays on the new side.
                 There is no loss stop. Mark is the total MTM of the open strikes. Step 1,500 on 1 lot sets a 1,200 lock. Above that step the lock trails at 80% of the peak. The open strikes close when trade MTM comes back to the last lock. Typing in the boxes does nothing until Save.
               </p>

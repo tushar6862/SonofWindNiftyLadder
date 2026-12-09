@@ -40,12 +40,31 @@ export function liveAtmStrikeForChain(chain: ChainResolved, spotPx: number | und
   return strikes.reduce((best, s) => (Math.abs(s - spot) < Math.abs(best - spot) ? s : best), strikes[0]!);
 }
 
+/**
+ * Synthetic ATM band. 25975–26025 is 26000. 26026–26074 is 26050.
+ * A price exactly halfway between two strikes goes to the multiple of 100.
+ */
+export function roundAtmStrike(px: number, step = 50): number | null {
+  if (!Number.isFinite(px) || !(px > 0)) return null;
+  const size = step > 0 ? step : 50;
+  const units = px / size;
+  const lower = Math.floor(units + 1e-9);
+  const frac = units - lower;
+  if (frac <= 1e-6) return lower * size;
+  if (frac >= 1 - 1e-6) return (lower + 1) * size;
+  if (Math.abs(frac - 0.5) <= 1e-6) {
+    const evenUnits = lower % 2 === 0 ? lower : lower + 1;
+    return evenUnits * size;
+  }
+  return (frac < 0.5 ? lower : lower + 1) * size;
+}
+
 function nearestListed(strikes: readonly number[], px: number): number | null {
   if (!strikes.length || !Number.isFinite(px)) return null;
   return strikes.reduce((best, s) => (Math.abs(s - px) < Math.abs(best - px) ? s : best));
 }
 
-/** Nearest listed strike to the synthetic future. Premiums are read at the seed, then again at the rounded strike. */
+/** Listed strike on the synthetic band. Premiums are read at the seed, then again at the rounded strike. */
 export function strikeFromSynthetic(opts: {
   seed: number;
   step: number;
@@ -55,7 +74,7 @@ export function strikeFromSynthetic(opts: {
   const step = Number(opts.step) > 0 ? Number(opts.step) : 50;
   const strikes = (opts.strikes ?? []).filter((n) => Number.isFinite(n) && n > 0);
   const snap = (px: number): number => {
-    const rounded = Math.round(px / step) * step;
+    const rounded = roundAtmStrike(px, step) ?? Math.round(px / step) * step;
     if (!strikes.length || strikes.includes(rounded)) return rounded;
     return nearestListed(strikes, px) ?? rounded;
   };
@@ -103,4 +122,11 @@ export function assertStrikeFromSynthetic(): void {
   if (held.strike !== 24300 || held.synth !== 24310.25) throw new Error("synthetic inside the half step stays");
   const bare = strikeFromSynthetic({ seed: 24300, step: 50, strikes, quote: () => null });
   if (bare.strike !== 24300 || bare.synth !== null) throw new Error("no premiums keeps the spot seed");
+  if (roundAtmStrike(25975) !== 26000 || roundAtmStrike(26019.4) !== 26000 || roundAtmStrike(26025) !== 26000) {
+    throw new Error("25975 to 26025 is 26000");
+  }
+  if (roundAtmStrike(26026) !== 26050 || roundAtmStrike(26066) !== 26050 || roundAtmStrike(26074) !== 26050) {
+    throw new Error("26026 to 26074 is 26050");
+  }
+  if (roundAtmStrike(26075) !== 26100) throw new Error("26075 is 26100");
 }

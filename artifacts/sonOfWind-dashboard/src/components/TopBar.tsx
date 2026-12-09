@@ -6,7 +6,7 @@ import { useAuth } from "@/auth/AuthContext";
 import { useLiveHiLo, useLiveSpotDayRef, useTickLtp } from "@/context/LiveLtpContext";
 import { FastLtp } from "@/components/FastLtp";
 import type { ChainResolved } from "@/types/market";
-import { liveAtmStrikeForChain, plausibleSpotPx, spotPxFloor, strikeFromSynthetic } from "@/lib/liveAtmStrike";
+import { liveAtmStrikeForChain, plausibleSpotPx, roundAtmStrike, spotPxFloor, strikeFromSynthetic } from "@/lib/liveAtmStrike";
 import { fmtPct, fmtPrice } from "@/lib/formatNumber";
 import { useLocation } from "wouter";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -314,7 +314,7 @@ export default function TopBar({
     typeof seedStrike === "number" && tickCe != null && tickCe > 0 && tickPe != null && tickPe > 0
       ? seedStrike + tickCe - tickPe
       : null;
-  const hopRounded = seedSyn != null ? Math.round(seedSyn / step) * step : null;
+  const hopRounded = seedSyn != null ? roundAtmStrike(seedSyn, step) : null;
   const hopStrike =
     hopRounded == null
       ? null

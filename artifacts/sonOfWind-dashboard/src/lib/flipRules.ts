@@ -6,6 +6,8 @@
  * Slippage 0.20–0.40 is display only and is never added to a fill.
  */
 
+import { roundAtmStrike } from "./liveAtmStrike";
+
 export const FLIP = {
   strikeStep: 50,
   lots: 2,
@@ -130,14 +132,13 @@ export function round2(n: number): number {
 }
 
 export function stageAtm(spot: number, step = FLIP.strikeStep): number | null {
-  if (!Number.isFinite(spot) || !(spot > 0)) return null;
-  return Math.round(spot / step) * step;
+  return roundAtmStrike(spot, step);
 }
 
 /** Keep the staged ATM while the reference is within 60 points. Past that, round the reference. */
 export function entryStrike(stagedAtm: number, liveSpot: number, step = FLIP.strikeStep): number {
   if (Math.abs(liveSpot - stagedAtm) <= FLIP.gapKeep) return stagedAtm;
-  return Math.round(liveSpot / step) * step;
+  return roundAtmStrike(liveSpot, step) ?? stagedAtm;
 }
 
 /**
@@ -647,6 +648,8 @@ export function assertFlipRules(): void {
   if (flipBuyQuantity(130) !== 260 || flipBuyQuantity(40) !== 80) throw new Error("flip buy qty");
   if (flipIndex("BANKNIFTY") !== null || flipIndex("NIFTY") !== "NIFTY") throw new Error("index gate");
   if (stageAtm(24326.4) !== 24350) throw new Error("stage round");
+  if (stageAtm(26019.4) !== 26000 || stageAtm(26025) !== 26000) throw new Error("band 26000");
+  if (stageAtm(26026) !== 26050 || stageAtm(26074) !== 26050) throw new Error("band 26050");
   if (entryStrike(24300, 24360) !== 24300) throw new Error("gap 60 keeps staged ATM");
   if (entryStrike(24300, 24361) !== 24350) throw new Error("gap past 60 rerounds");
   if (cycleStrike(24300, 24320, 120.5, 110.25) !== 24300) throw new Error("synthetic rounds to the staged strike");

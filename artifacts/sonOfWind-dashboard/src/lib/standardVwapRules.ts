@@ -2,11 +2,12 @@
  * Nifty Standard VWAP.
  * The synthetic ATM is locked, then CE and PE are watched on their own OHLC4 session VWAP.
  * Nothing is sold at the clock. A side trades only after its premium crosses that VWAP once.
- * A cross above buys. A cross below sells. CE and PE do not have to trade together.
+ * A cross above VWAP buys. A cross below VWAP sells. CE and PE do not have to trade together.
  * An open short that crosses above buys twice the short. An open long that crosses below sells twice the long.
  * There is no loss stop. Once combined MTM reaches the step, a lock floor is set and then trails at 80% of the peak.
  */
 
+import { roundAtmStrike } from "./liveAtmStrike";
 import {
   bookedLong,
   bookedShort,
@@ -102,6 +103,47 @@ export function vwapEntryDue(nowSecs: number, mode: VwapEntryMode, entrySecs: nu
   return nowSecs >= entrySecs;
 }
 
+function listedRound(strikes: readonly number[], px: number, step: number): number {
+  const rounded = roundAtmStrike(px, step) ?? px;
+  if (!strikes.length || strikes.includes(rounded)) return rounded;
+  return strikes.reduce((best, strike) => (Math.abs(strike - px) < Math.abs(best - px) ? strike : best));
+}
+
+/** Premiums are read at the seed, then again at the rounded-up strike. */
+export function vwapAtmFromSynthetic(opts: {
+  seed: number;
+  step: number;
+  strikes?: readonly number[];
+  quote: (strike: number) => { ce?: number | null; pe?: number | null } | null | undefined;
+}): { strike: number; synth: number | null } {
+  const step = Number(opts.step) > 0 ? Number(opts.step) : 50;
+  const strikes = (opts.strikes ?? []).filter((n) => Number.isFinite(n) && n > 0);
+  if (!Number.isFinite(opts.seed) || !(opts.seed > 0)) return { strike: opts.seed, synth: null };
+  let strike = listedRound(strikes, opts.seed, step);
+  let synth: number | null = null;
+  const seen = new Set<number>();
+  for (let i = 0; i < 4; i++) {
+    if (seen.has(strike)) break;
+    seen.add(strike);
+    const row = opts.quote(strike);
+    const ce = row?.ce;
+    const pe = row?.pe;
+    if (typeof ce !== "number" || typeof pe !== "number" || !(ce > 0) || !(pe > 0)) return { strike, synth };
+    synth = strike + ce - pe;
+    const next = listedRound(strikes, synth, step);
+    if (next === strike) return { strike, synth };
+    const hop = opts.quote(next);
+    const hopCe = hop?.ce;
+    const hopPe = hop?.pe;
+    if (typeof hopCe !== "number" || typeof hopPe !== "number" || !(hopCe > 0) || !(hopPe > 0)) {
+      return { strike: next, synth };
+    }
+    if (seen.has(next)) return { strike: Math.max(strike, next), synth };
+    strike = next;
+  }
+  return { strike, synth };
+}
+
 /** Timer freezes the synthetic ATM this many seconds before the watch, so both strikes are already addressed. */
 export function vwapStrikeLockDue(nowSecs: number, mode: VwapEntryMode, entrySecs: number | null): boolean {
   if (mode === "normal") return true;
@@ -143,6 +185,7 @@ export function ohlc4SessionVwap(
   };
 }
 
+/** Above means the premium is over VWAP. Below means it is under VWAP. Equal keeps the last side. */
 export function priceBand(ltp: number | null, vwap: number | null): VwapBand | null {
   if (ltp == null || vwap == null || !(ltp > 0) || !(vwap > 0)) return null;
   if (ltp > vwap) return "above";
@@ -292,6 +335,26 @@ export function assertStandardVwapRules(): void {
   if (strikeLockSecs(parseVwapClock("09:15:00") ?? 0) !== 9 * 3600 + 14 * 60 + 55) throw new Error("lock 09:14:55");
   if (formatClock(9 * 3600 + 14 * 60 + 55) !== "09:14:55") throw new Error("format lock");
   if (vwapClockDraft("091500") !== "09:15:00") throw new Error("draft");
+  const stayed = vwapAtmFromSynthetic({
+    seed: 26050,
+    step: 50,
+    strikes: [26000, 26050, 26100],
+    quote: (strike) => (strike === 26050 ? { ce: 80, pe: 64 } : null),
+  });
+  if (stayed.strike !== 26050 || stayed.synth !== 26066) throw new Error("26066 stays 26050");
+  const pulled = vwapAtmFromSynthetic({
+    seed: 26050,
+    step: 50,
+    strikes: [26000, 26050, 26100],
+    quote: (strike) => {
+      if (strike === 26050) return { ce: 30, pe: 60.6 };
+      if (strike === 26000) return { ce: 90, pe: 70.6 };
+      return null;
+    },
+  });
+  if (pulled.strike !== 26000 || pulled.synth == null || Math.abs(pulled.synth - 26019.4) > 0.001) {
+    throw new Error("synthetic 26019 locks 26000");
+  }
   if (!vwapStrikeLockDue(9 * 3600 + 14 * 60 + 55, "timer", parseVwapClock("09:15:00"))) throw new Error("lock due");
   if (vwapStrikeLockDue(9 * 3600 + 14 * 60 + 54, "timer", parseVwapClock("09:15:00"))) throw new Error("lock early");
   if (vwapEntryDue(9 * 3600 + 14 * 60 + 59, "timer", parseVwapClock("09:15:00"))) throw new Error("watch early");
