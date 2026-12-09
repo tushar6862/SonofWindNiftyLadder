@@ -4,8 +4,10 @@ import {
   fyersOwnsLtp,
   fyersPrintAgeMs,
   peekFyersWsLtp,
+  peekLiveAtp,
   peekLiveLtp,
   peekLiveTick,
+  quoteSeenAgeMs,
   socketPrintAgeMs,
   subscribeLiveLtp,
 } from "@/context/LiveLtpContext";
@@ -162,10 +164,18 @@ function rememberQty(legs: readonly { iid: number; qty: number }[]): void {
   for (const leg of legs) if (leg.iid > 0 && leg.qty > 0) openQty.set(leg.iid, leg.qty);
 }
 
+/** A premium that has not changed is still a price. Stuck means the feed has gone quiet. */
+const FEED_STALE_MS = 15_000;
+
 function quoteAgeMs(iid: number): number | null {
+  const ages: number[] = [];
   const tick = peekLiveTick(iid);
-  if (tick && tick.ltpAt > 0) return performance.now() - tick.ltpAt;
-  const ages = [fyersPrintAgeMs(iid), socketPrintAgeMs(iid)].filter((age): age is number => age != null);
+  const now = performance.now();
+  if (tick && tick.ltpAt > 0) ages.push(now - tick.ltpAt);
+  if (tick && tick.bookAt > 0) ages.push(now - tick.bookAt);
+  for (const age of [quoteSeenAgeMs(iid), fyersPrintAgeMs(iid), socketPrintAgeMs(iid)]) {
+    if (age != null) ages.push(age);
+  }
   if (!ages.length) return null;
   return Math.min(...ages);
 }
@@ -173,7 +183,7 @@ function quoteAgeMs(iid: number): number | null {
 function quotesAreLive(ids: number[]): boolean {
   return ids.every((id) => {
     const age = quoteAgeMs(id);
-    return age == null || age <= 3_000;
+    return age == null || age <= FEED_STALE_MS;
   });
 }
 
@@ -191,7 +201,7 @@ function rawQuote(iid: number): number | null {
 
 function decisionPx(iid: number): number | null {
   const age = quoteAgeMs(iid);
-  if (age != null && age > 3_000) return null;
+  if (age != null && age > FEED_STALE_MS) return null;
   const raw = rawQuote(iid);
   const qty = openQty.get(iid) ?? 0;
   const cap = qty > 0 ? markJumpPoints(qty) : Number.POSITIVE_INFINITY;
@@ -352,6 +362,16 @@ function freshVwap(row: VwapPrint | undefined): number | null {
   if (!row || row.vwap == null || !(row.vwap > 0)) return null;
   if (Date.now() - row.at > VWAP_STALE_MS) return null;
   return row.vwap;
+}
+
+/** Session VWAP is on the card before any order. A print from before 09:15 is ignored. */
+function deskVwap(iid: number, row: VwapPrint | undefined): number | null {
+  const now = clockSecs(istNow());
+  const open = 9 * 3600 + 15 * 60;
+  if (now < open) return null;
+  const atp = peekLiveAtp(iid, Date.now() - (now - open) * 1000);
+  if (atp != null && atp > 0) return atp;
+  return freshVwap(row);
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -596,6 +616,14 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
         if (row && res.optionSegment > 0) {
           pin.push({ exchangeSegment: res.optionSegment, exchangeInstrumentID: row.ce });
           pin.push({ exchangeSegment: res.optionSegment, exchangeInstrumentID: row.pe });
+        }
+        const held = lockRef.current;
+        if (held && res.optionSegment > 0 && held.strike !== strike) {
+          const lockedRow = rowAt(res, held.strike);
+          if (lockedRow) {
+            pin.push({ exchangeSegment: res.optionSegment, exchangeInstrumentID: lockedRow.ce });
+            pin.push({ exchangeSegment: res.optionSegment, exchangeInstrumentID: lockedRow.pe });
+          }
         }
         for (const leg of legsRef.current) {
           pin.push({ exchangeSegment: leg.segment, exchangeInstrumentID: leg.iid });
@@ -993,13 +1021,13 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
         const expiry = live?.expiry || locked?.expiry || "";
         if (!(iid > 0) || !(segment > 0) || !(strike > 0)) continue;
         const ltp = decisionPx(iid);
-        const vwap = freshVwap(vwapRef.current.get(iid));
+        const vwap = deskVwap(iid, vwapRef.current.get(iid));
         if (ltp == null) {
-          note(`stuck-${side}`, `${side} price stuck. This strike waits for a new print.`, "info");
+          note(`stuck-${side}`, `${side} quote is quiet. The locked strike stays. It trades when the price prints again.`, "info");
           continue;
         }
         if (vwap == null) {
-          note(`vwap-${side}`, `${side} OHLC4 VWAP is not ready. No trade.`, "info");
+          note(`vwap-${side}`, `${side} VWAP is not ready. No trade.`, "info");
           continue;
         }
         const prevHold = bandHold.get(iid) ?? null;
@@ -1197,17 +1225,20 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
   const spotShown = chain ? shownSpot(chain) : null;
   const spotSeed = spotShown != null ? stageAtm(spotShown) : chain && chain.atmStrike > 0 ? chain.atmStrike : null;
   const marketAtm = chain != null && spotSeed != null ? strikeOnChain(chain, spotSeed, displayPx) : null;
-  const previewStrike = ceLeg?.strike ?? peLeg?.strike ?? pairLock?.strike ?? marketAtm?.strike ?? (chain && chain.atmStrike > 0 ? chain.atmStrike : null);
+  const heldStrike = ceLeg?.strike ?? peLeg?.strike ?? pairLock?.strike ?? null;
+  const previewStrike = heldStrike ?? marketAtm?.strike ?? (chain && chain.atmStrike > 0 ? chain.atmStrike : null);
   const previewRow = chain && previewStrike != null ? rowAt(chain, previewStrike) : null;
   const ceIid = ceLeg?.iid ?? pairLock?.ceIid ?? previewRow?.ce ?? 0;
   const peIid = peLeg?.iid ?? pairLock?.peIid ?? previewRow?.pe ?? 0;
-  const atmShow = marketAtm?.strike ?? previewStrike;
+  const atmShow = heldStrike ?? marketAtm?.strike ?? previewStrike;
   const atmRow = chain && atmShow != null ? rowAt(chain, atmShow) : null;
   const atmCe = atmRow ? displayPx(atmRow.ce) : null;
   const atmPe = atmRow ? displayPx(atmRow.pe) : null;
   const synth = marketAtm?.synth ?? (atmShow != null && atmCe != null && atmPe != null ? atmShow + atmCe - atmPe : null);
   const ceVwap = vwapMap.get(ceIid);
   const peVwap = vwapMap.get(peIid);
+  const ceVwapPx = deskVwap(ceIid, ceVwap);
+  const peVwapPx = deskVwap(peIid, peVwap);
   const ceLive = ceIid > 0 ? displayPx(ceIid) : null;
   const peLive = peIid > 0 ? displayPx(peIid) : null;
 
@@ -1261,10 +1292,10 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
       : !legs.length && entryDone
         ? "Waiting cross"
         : priceStuck
-          ? "Price stuck"
+          ? "Quote quiet"
           : floor > 0
             ? `Floor ${fmtPrice(floor)}`
-            : "OHLC4 VWAP";
+            : "VWAP";
 
   const draftDirty =
     draftLots !== String(lots) ||
@@ -1293,7 +1324,8 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
   const qtyLabel = `${lots} × ${FLIP.lotSize.NIFTY} = ${fmtQty(sellQuantity("NIFTY", lots))}`;
 
   const cardLine = (leg: OpenLeg | null, iid: number, ltp: number | null, mark: number | null, print: VwapPrint | undefined) => {
-    const band = ltp != null && print?.vwap != null ? priceBand(ltp, print.vwap) : null;
+    const shownVwap = deskVwap(iid, print);
+    const band = ltp != null && shownVwap != null ? priceBand(ltp, shownVwap) : null;
     return (
       <>
         <div className={`text-[14px] font-extrabold tabular-nums ${leg?.side === "PE" ? "ramsetu-glass-table__strike--pe" : "text-cd-green"}`}>
@@ -1303,9 +1335,9 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
           {"LTP "}
           {iid > 0 ? <LivePx iid={iid} /> : "—"}
           {mark != null ? ` · MTM ${fmtPnl(mark)}` : leg ? " · MTM —" : ""}
-          {print?.vwap != null ? ` · VWAP ${fmtPrice(print.vwap)}` : " · VWAP —"}
+          {shownVwap != null ? ` · VWAP ${fmtPrice(shownVwap)}` : " · VWAP —"}
           {leg ? ` · qty ${fmtQty(leg.qty)}` : ""}
-          {ltp != null && print?.vwap != null ? (band === "above" ? " · above" : band === "below" ? " · below" : " · on vwap") : ""}
+          {ltp != null && shownVwap != null ? (band === "above" ? " · above" : band === "below" ? " · below" : " · on vwap") : ""}
         </div>
       </>
     );
@@ -1325,7 +1357,7 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
             <div className="n930-px n930-px--ce">{ceIid > 0 ? <LivePx iid={ceIid} /> : "—"}</div>
             <div className="n930-meta">
               {ceLeg ? `${fmtStrike(ceLeg.strike)} · ${ceLeg.mode}` : previewStrike != null ? `${fmtStrike(previewStrike)} · ${entryDone ? "flat" : "watch"}` : chainNote || "—"}
-              {ceVwap?.vwap != null ? ` · VWAP ${fmtPrice(ceVwap.vwap)}` : ""}
+              {ceVwapPx != null ? ` · VWAP ${fmtPrice(ceVwapPx)}` : ""}
             </div>
           </div>
           <div className="n930-cell">
@@ -1333,7 +1365,7 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
             <div className="n930-px n930-px--pe">{peIid > 0 ? <LivePx iid={peIid} /> : "—"}</div>
             <div className="n930-meta">
               {peLeg ? `${fmtStrike(peLeg.strike)} · ${peLeg.mode}` : previewStrike != null ? `${fmtStrike(previewStrike)} · ${entryDone ? "flat" : "watch"}` : chainNote || "—"}
-              {peVwap?.vwap != null ? ` · VWAP ${fmtPrice(peVwap.vwap)}` : ""}
+              {peVwapPx != null ? ` · VWAP ${fmtPrice(peVwapPx)}` : ""}
             </div>
           </div>
           <div className="n930-cell">
@@ -1492,7 +1524,7 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
             {`Trade MTM ${fmtPnl(gross)} is the total of the strikes that are open. One strike can be open alone. Step ${fmtPrice(stepLevel)}. Lock ${fmtPrice(lockLevel)}.`}
             {floor > 0 ? ` Floor ${fmtPrice(floor)}.` : " Floor is not set."}
             {peak != null ? ` Peak ${fmtPrice(peak)}.` : ""}
-            {priceStuck ? " Price stuck. The floor waits for a new print." : ""}
+            {priceStuck ? " Quote quiet. The floor waits for a live print." : ""}
           </p>
         </div>
 
@@ -1507,7 +1539,7 @@ export default function StandardVwapPanel({ index, active }: { index: IndexName;
             {!logs.length ? (
               <p className="text-[14px] font-semibold leading-snug text-foreground/80">
                 NIFTY only. ATM follows the synthetic band: 25975 to 26025 locks 26000, and 26026 to 26074 locks 26050. Timer START before 09:15 locks that strike at 09:14:55. At 09:15:00 the desk only watches CE and PE. It does not sell the straddle. Normal START watches the current synthetic ATM on the next tick. STOP books whatever is open at market.
-                Each strike needs one cross of its own OHLC4 VWAP before it trades. A cross above buys that strike. A cross below sells it. CE and PE do not have to trade together. If only one crosses, only that strike stays open. After the position is open, an opposite cross flips it: the order is twice the open quantity, the old side books, and the same lot stays on the new side.
+                Each strike needs one cross of its own exchange VWAP before it trades. That is the same average price Angel One shows from 09:15. A cross above buys that strike. A cross below sells it. CE and PE do not have to trade together. If only one crosses, only that strike stays open. After the position is open, an opposite cross flips it: the order is twice the open quantity, the old side books, and the same lot stays on the new side.
                 There is no loss stop. Mark is the total MTM of the open strikes. Step 1,500 on 1 lot sets a 1,200 lock. Above that step the lock trails at 80% of the peak. The open strikes close when trade MTM comes back to the last lock. Typing in the boxes does nothing until Save.
               </p>
             ) : (

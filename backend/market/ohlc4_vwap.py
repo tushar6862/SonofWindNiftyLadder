@@ -131,14 +131,66 @@ def _session_bars(symbol: str, session_start: int, now_epoch: int) -> list[dict[
     return bars
 
 
+def _quote_atp(symbols: list[str], session_start: int) -> dict[str, float]:
+    """Exchange average price from 09:15. A last trade from the previous session is ignored."""
+    import requests
+
+    from market.fyers_ltp import access_token_header, has_access_token
+
+    if not symbols or not has_access_token():
+        return {}
+    header = access_token_header()
+    if not header:
+        return {}
+    try:
+        response = requests.get(
+            "https://api-t1.fyers.in/data/quotes",
+            params={"symbols": ",".join(symbols[:8])},
+            headers={"Authorization": header},
+            timeout=8,
+        )
+        data = response.json() if response.content else {}
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    found: dict[str, float] = {}
+    rows = data.get("d") or data.get("data") or []
+    if not isinstance(rows, list):
+        return {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        values = row.get("v") if isinstance(row.get("v"), dict) else row
+        if not isinstance(values, dict):
+            continue
+        symbol = str(row.get("n") or values.get("symbol") or values.get("n") or "").strip().upper()
+        if symbol and ":" not in symbol:
+            symbol = f"NSE:{symbol}"
+        try:
+            atp = float(values.get("atp") or values.get("avg_price") or 0)
+        except (TypeError, ValueError):
+            atp = 0.0
+        try:
+            traded = float(values.get("tt") or values.get("last_traded_time") or 0)
+        except (TypeError, ValueError):
+            traded = 0.0
+        if traded > 1e12:
+            traded = traded / 1000.0
+        if symbol and atp > 0 and traded >= session_start:
+            found[symbol] = atp
+    return found
+
+
 def vwap_for_iids(instrument_ids: list[int], now: float | None = None) -> list[dict[str, Any]]:
-    """Volume-weighted OHLC4 VWAP of each option from 09:15 IST."""
+    """Angel One's session average from 09:15. This is ready before this desk sends an order."""
     from market.fyers_ltp import fyers_symbol_for_iid
 
     stamp = time.time() if now is None else float(now)
     start = session_open_epoch(stamp)
     rows: list[dict[str, Any]] = []
     seen: set[int] = set()
+    pending: list[tuple[int, str]] = []
     for raw in instrument_ids:
         try:
             iid = int(raw)
@@ -156,10 +208,29 @@ def vwap_for_iids(instrument_ids: list[int], now: float | None = None) -> list[d
             row = {"iid": iid, "ok": False, "error": "No Fyers symbol for this option."}
             rows.append(row)
             continue
-        stats = vwap_from_bars(_session_bars(symbol, start, int(stamp) + 5), start)
-        row = {"iid": iid, "ok": stats["vwap"] is not None, "symbol": symbol, **stats}
-        if not row["ok"]:
-            row["error"] = "No 09:15 session candles yet."
+        pending.append((iid, symbol))
+    if stamp < start:
+        for iid, symbol in pending:
+            row = {"iid": iid, "ok": False, "symbol": symbol, "vwap": None, "error": "VWAP starts at 09:15."}
+            _CACHE[iid] = (stamp, row)
+            rows.append(row)
+        return rows
+    atp_by_symbol = _quote_atp([symbol for _iid, symbol in pending], start)
+    for iid, symbol in pending:
+        atp = atp_by_symbol.get(symbol)
+        if atp is None:
+            bare = symbol.replace("NSE:", "").replace("BSE:", "")
+            for key, value in atp_by_symbol.items():
+                if key.replace("NSE:", "").replace("BSE:", "") == bare:
+                    atp = value
+                    break
+        if atp is not None and atp > 0:
+            row = {"iid": iid, "ok": True, "symbol": symbol, "vwap": round(atp, 4), "source": "atp"}
+        else:
+            stats = vwap_from_bars(_session_bars(symbol, start, int(stamp) + 5), start)
+            row = {"iid": iid, "ok": stats["vwap"] is not None, "symbol": symbol, "source": "ohlc4", **stats}
+            if not row["ok"]:
+                row["error"] = "No 09:15 VWAP yet."
         _CACHE[iid] = (stamp, row)
         rows.append(row)
     return rows

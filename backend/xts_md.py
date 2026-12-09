@@ -2821,7 +2821,7 @@ class MarketDataStreamer:
         except Exception:
             pass
         if isinstance(extras, dict):
-            for k in ("prevClose", "dayOpen", "dayHigh", "dayLow", "percentChange"):
+            for k in ("atp", "prevClose", "dayOpen", "dayHigh", "dayLow", "percentChange"):
                 try:
                     v = float(extras.get(k) or 0.0)
                 except Exception:

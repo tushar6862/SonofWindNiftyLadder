@@ -449,10 +449,26 @@ def _sanitize_index_quote(sym: str, ltp: float, extras: dict[str, float]) -> tup
     return px, clean
 
 
+def _atp_is_today(ltt: float) -> bool:
+    """Keep the average only after today's 09:15 trade. Yesterday's ATP must not open the desk."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    traded = float(ltt or 0.0)
+    if traded > 1e12:
+        traded = traded / 1000.0
+    if traded <= 0:
+        return False
+    ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+    opened = ist.replace(hour=9, minute=15, second=0, microsecond=0)
+    return traded >= opened.timestamp()
+
+
 def _quote_extras(v: dict[str, Any]) -> dict[str, float]:
     out: dict[str, float] = {}
     mapping = {
         "prevClose": ("prev_close_price", "prev_close", "previous_close"),
+        "atp": ("atp", "avg_price", "average_price"),
         "dayOpen": ("open_price", "open"),
         "dayHigh": ("high_price", "high"),
         "dayLow": ("low_price", "low"),
@@ -967,6 +983,8 @@ class FyersLtpFeed:
             ltp, extras = _sanitize_index_quote(sym, _px(v.get("lp") or v.get("ltp")), _quote_extras(v))
             if ltp <= 0:
                 continue
+            if not _atp_is_today(_px(v.get("tt") or v.get("last_traded_time"))):
+                extras.pop("atp", None)
             pair = self._resolve_pair(sym)
             if pair is None:
                 continue
@@ -1011,11 +1029,13 @@ class FyersLtpFeed:
         if ltp <= 0:
             return
         try:
-            ltt = float(msg.get("last_traded_time") or msg.get("ltt") or msg.get("exch_feed_time") or 0.0)
+            ltt = float(msg.get("last_traded_time") or msg.get("ltt") or msg.get("exch_feed_time") or msg.get("tt") or 0.0)
         except Exception:
             ltt = 0.0
         if ltt > 1e12:
             ltt = ltt / 1000.0
+        if not _atp_is_today(ltt):
+            extras.pop("atp", None)
         pair = self._resolve_pair(sym)
         if pair is None:
             return

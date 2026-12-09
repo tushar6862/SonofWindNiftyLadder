@@ -104,6 +104,33 @@ export function peekLiveLtp(id: number): number | null {
   return row && row.ltp > 0 ? row.ltp : null;
 }
 
+/** Exchange average traded price from 09:15. This is the VWAP Angel One shows. */
+const liveAtpPeek = new Map<number, number>();
+const liveAtpSeenAt = new Map<number, number>();
+
+export function rememberLiveAtp(id: number, atp: number): void {
+  if (!Number.isFinite(id) || id <= 0 || !(atp > 0)) return;
+  liveAtpPeek.set(id, atp);
+  liveAtpSeenAt.set(id, Date.now());
+}
+
+export function peekLiveAtp(id: number, sessionOpenMs = 0): number | null {
+  if (!Number.isFinite(id) || id <= 0) return null;
+  if (sessionOpenMs > 0 && (liveAtpSeenAt.get(id) ?? 0) < sessionOpenMs) return null;
+  const px = liveAtpPeek.get(id);
+  return px != null && px > 0 ? px : null;
+}
+
+/** Last time a packet confirmed this token, including a repeat of the same LTP. */
+const quoteSeenAt = new Map<number, number>();
+
+export function quoteSeenAgeMs(id: number): number | null {
+  if (!Number.isFinite(id) || id <= 0) return null;
+  const t = quoteSeenAt.get(id);
+  if (t == null) return null;
+  return performance.now() - t;
+}
+
 /** Ms since the last Fyers websocket print. null when this token has not printed on the socket. */
 export function fyersPrintAgeMs(id: number): number | null {
   if (!Number.isFinite(id) || id <= 0) return null;
@@ -208,6 +235,7 @@ function rememberLiveTick(
     bookAt: bookChanged ? now : prev?.bookAt ?? 0,
     printTs: nextPrintTs,
   });
+  quoteSeenAt.set(id, now);
   // Paint DOM listeners first — before React map flush.
   if (ltpChanged) {
     const subs = ltpPaintListeners.get(id);
@@ -446,6 +474,7 @@ export function LiveLtpProvider({ children }: { children: ReactNode }) {
           const id = Number(k);
           if (!Number.isFinite(id) || id <= 0) continue;
           if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) continue;
+          rememberLiveAtp(id, v);
           if (next[id] !== v) {
             next[id] = v;
             changed = true;
@@ -564,6 +593,7 @@ export function LiveLtpProvider({ children }: { children: ReactNode }) {
     setHiLoMap({});
     setSpotDayRef({});
     liveTickPeek.clear();
+    quoteSeenAt.clear();
     socketPrintAt.clear();
     fyersPrintAt.clear();
     fyersWsLtp.clear();
@@ -618,6 +648,7 @@ export function LiveLtpProvider({ children }: { children: ReactNode }) {
         let next: AtpMapState | null = null;
         for (const [id, p] of batch) {
           if (p.atp == null || !Number.isFinite(p.atp) || p.atp <= 0) continue;
+          rememberLiveAtp(id, p.atp);
           if ((next ?? m)[id] === p.atp) continue;
           if (!next) next = { ...m };
           next[id] = p.atp;
